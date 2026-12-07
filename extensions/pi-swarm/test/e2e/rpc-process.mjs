@@ -207,7 +207,7 @@ export class RpcProcess {
     this.assertHealthy();
     return response;
   }
-  async killSwarm(command = "/kill-full-swarm") {
+  async killSwarm(command = "/swarm kill-all") {
     this.confirm = (record) => record.title === "Stop full swarm?";
     try {
       return await this.prompt(command);

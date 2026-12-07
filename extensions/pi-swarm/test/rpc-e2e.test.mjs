@@ -258,7 +258,7 @@ test(
       assert.equal(initial.model.provider, "swarm-e2e");
       assert.equal(initial.model.baseUrl, model.baseUrl);
       const commands = (await root.request("get_commands")).data.commands;
-      for (const name of ["swarm", "kill-full-swarm"])
+      for (const name of ["swarm"])
         assert(
           commands.some((c) => c.name === name && c.source === "extension"),
         );
@@ -580,11 +580,20 @@ test(
             .slice(before.length)
             .every(
               (e) =>
-                e.type === "model_change" &&
-                e.provider === "swarm-e2e" &&
-                e.modelId === "fake",
+                (e.type === "model_change" &&
+                  e.provider === "swarm-e2e" &&
+                  e.modelId === "fake") ||
+                (e.type === "custom_message" &&
+                  e.customType === "pi-swarm-resumed" &&
+                  e.details.launch_id === a.launch_id),
             ),
-          "idle restart may record model selection, not duplicate messages or assignments",
+          "idle restart records model selection and one non-triggering resume notice, without duplicate collaboration or assignments",
+        );
+        assert.equal(
+          history
+            .slice(before.length)
+            .filter((e) => e.customType === "pi-swarm-resumed").length,
+          1,
         );
         assert.equal(a.session_ref, first.s.agents[a.agent_id].session_ref);
         assert.equal(a.parent_agent_id, rootId);
@@ -598,7 +607,7 @@ test(
         ),
       );
       const beforeGrace = model.requests.length;
-      await root.killSwarm("/kill-full-swarm --graceful --timeout 0.25");
+      await root.killSwarm("/swarm kill-all --graceful --timeout 0.25");
       await until(
         "graceful idle shutdown confirms exits without model turns",
         stoppedWorkers,

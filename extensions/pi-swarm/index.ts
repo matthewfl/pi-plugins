@@ -83,6 +83,7 @@ export default function swarmExtension(pi: ExtensionAPI) {
     current = ctx;
     stopped = false;
     const s = await swarm.state();
+    if (!worker) swarm.configAgentDir = getAgentDir();
     assert(s.agents[swarm.actor], "Unregistered swarm binding");
     if (!worker) {
       assert(
@@ -103,6 +104,7 @@ export default function swarmExtension(pi: ExtensionAPI) {
         agent_id: swarm.actor,
         implementation_version: VERSION,
         protocol_version: 1,
+        supported_protocol_versions: [1],
         pi_version: PI_VERSION,
         host,
         pid: process.pid,
@@ -187,6 +189,13 @@ export default function swarmExtension(pi: ExtensionAPI) {
           break; // receipt only after persisted session entry is observed
         }
         await serviceLaunches(swarm);
+        if (lastError) {
+          lastError = "";
+          await fs.rm(
+            swarm.path("agents", swarm.actor, "runtime", "diagnostic.json"),
+            { force: true },
+          );
+        }
         await atomic(
           swarm.path("agents", swarm.actor, "runtime", "heartbeat.json"),
           record("heartbeat", {
@@ -338,12 +347,6 @@ export default function swarmExtension(pi: ExtensionAPI) {
     obj({ namespace_dir: opt(str()) }),
     "Bind this interactive session as a swarm root, without launching agents.",
     (p, c) => initialize(c, p.namespace_dir),
-  );
-  tool(
-    "reload_swarm_config",
-    empty,
-    "Root: approve settings/launch scripts for future attempts.",
-    () => bound().reloadConfig(getAgentDir()),
   );
   tool(
     "fork_subagent",
@@ -563,13 +566,17 @@ export default function swarmExtension(pi: ExtensionAPI) {
       recent_messages: recent,
     };
   }
-  async function view(ctx: any, details?: string) {
+  async function view(ctx: any, details?: string, tab = "agents") {
     const target = bound();
     if (ctx.mode !== "tui") {
       notify(
         truncateHead(
           JSON.stringify(
-            details ? await agentDetails(details) : await target.agents(),
+            details
+              ? await agentDetails(details)
+              : tab === "channels"
+                ? await target.searchChannels()
+                : await target.agents(),
             null,
             2,
           ),
@@ -577,7 +584,7 @@ export default function swarmExtension(pi: ExtensionAPI) {
       );
       return;
     }
-    const load = async () => {
+    const load = async ({ channelQuery = "" } = {}) => {
       const state = await target.state(),
         result = await target.agents({ limit: Number.MAX_SAFE_INTEGER });
       const controls = new Map(
@@ -586,8 +593,20 @@ export default function swarmExtension(pi: ExtensionAPI) {
       for (const agent of result.agents)
         for (const control of await target.controls(state, agent.agent_id))
           controls.set(control.request_id, control);
+      const channelSearch = await target.searchChannels({
+        search_messages: channelQuery || undefined,
+        limit: Number.MAX_SAFE_INTEGER,
+      });
+      const hits = new Set(
+        (channelSearch.message_matches ?? []).map((m) => m.channel_name),
+      );
       return {
         agents: result.agents,
+        channels: channelSearch.channels.map((c) => ({
+          ...c,
+          search_match: hits.has(c.name),
+        })),
+        channel_query: channelQuery,
         root: state.root,
         latches: state.latches,
         controls: [...controls.values()],
@@ -612,6 +631,25 @@ export default function swarmExtension(pi: ExtensionAPI) {
             loadDetails: agentDetails,
             namespace: target.dir,
             initialAgent: details,
+            initialTab: tab,
+            loadChannelDetails: async (name, query, after_sequence = 0) => {
+              // Pagination stays in the UI; browsing does not subscribe the root.
+              const page = await target.readChannel({
+                name,
+                after_sequence,
+                limit: 100,
+              });
+              return {
+                ...page,
+                messages: query
+                  ? page.messages.filter((m) =>
+                      m.content
+                        .toLocaleLowerCase()
+                        .includes(query.toLocaleLowerCase()),
+                    )
+                  : page.messages,
+              };
+            },
           },
           DashboardUI,
         ),
@@ -628,7 +666,7 @@ export default function swarmExtension(pi: ExtensionAPI) {
   }
   pi.registerCommand("swarm", {
     description:
-      "Manage swarm: init, agents, inspect ID, config [reload], version, stop ID, restart-all/resume",
+      "Manage swarm: init, agents, channels, inspect ID, config, version, stop ID, kill-all, restart-all/resume",
     handler: async (args, ctx) => {
       current = ctx;
       try {
@@ -642,9 +680,7 @@ export default function swarmExtension(pi: ExtensionAPI) {
         if (cmd === "config") {
           notify(
             JSON.stringify(
-              rest[0] === "reload"
-                ? await bound().reloadConfig(getAgentDir())
-                : await bound().config(),
+              (await bound().refreshConfig()) ?? (await bound().config()),
               null,
               2,
             ),
@@ -657,6 +693,8 @@ export default function swarmExtension(pi: ExtensionAPI) {
             JSON.stringify(
               {
                 namespace: await swarm.pin(),
+                local_build: VERSION,
+                supported_protocol_versions: [1],
                 run_epoch: s.epoch,
                 agents: (
                   await swarm.agents({ limit: Number.MAX_SAFE_INTEGER })
@@ -669,6 +707,10 @@ export default function swarmExtension(pi: ExtensionAPI) {
               2,
             ),
           );
+          return;
+        }
+        if (cmd === "kill-all") {
+          await killAll(rest.join(" "), ctx);
           return;
         }
         if (cmd === "resume" || cmd === "restart-all") {
@@ -690,41 +732,41 @@ export default function swarmExtension(pi: ExtensionAPI) {
           );
           return;
         }
-        await view(ctx, cmd === "inspect" ? rest[0] : undefined);
+        await view(
+          ctx,
+          cmd === "inspect" ? rest[0] : undefined,
+          cmd === "channels" ? "channels" : "agents",
+        );
       } catch (e) {
         notify(e.message, "error");
       }
     },
   });
-  pi.registerCommand("kill-full-swarm", {
-    description:
-      "Stop all workers and root model; retain shell and sessions. --graceful [--timeout 180]",
-    handler: async (args, ctx) => {
-      current = ctx;
-      try {
-        if (
-          !(await ctx.ui.confirm(
-            "Stop full swarm?",
-            "Retains sessions and stop latch until explicit resume.",
-          ))
-        )
-          return;
-        const words = args.trim().split(/\s+/);
-        const result = await bound().stop({
-          root_model: true,
-          mode: words.includes("--graceful") ? "graceful" : "immediate",
-          timeout_seconds: words.includes("--timeout")
-            ? Number(words[words.indexOf("--timeout") + 1])
-            : 180,
-        });
-        notify(JSON.stringify(result));
-        if (!words.includes("--graceful")) {
-          rootStopsObserved.add(result.operation_id);
-          ctx.abort();
-        }
-      } catch (e) {
-        notify(e.message, "error");
+  async function killAll(args: string, ctx: any) {
+    current = ctx;
+    try {
+      if (
+        !(await ctx.ui.confirm(
+          "Stop full swarm?",
+          "Retains sessions and stop latch until explicit resume.",
+        ))
+      )
+        return;
+      const words = args.trim().split(/\s+/);
+      const result = await bound().stop({
+        root_model: true,
+        mode: words.includes("--graceful") ? "graceful" : "immediate",
+        timeout_seconds: words.includes("--timeout")
+          ? Number(words[words.indexOf("--timeout") + 1])
+          : 180,
+      });
+      notify(JSON.stringify(result));
+      if (!words.includes("--graceful")) {
+        rootStopsObserved.add(result.operation_id);
+        ctx.abort();
       }
-    },
-  });
+    } catch (e) {
+      notify(e.message, "error");
+    }
+  }
 }

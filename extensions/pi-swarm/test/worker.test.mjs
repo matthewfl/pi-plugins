@@ -7,6 +7,7 @@ import { fixture, child, launch, until } from "./helpers.mjs";
 import { atomic, json } from "../storage.ts";
 import { workerArgs } from "../runtime.ts";
 import { supervise } from "../worker.mjs";
+import { sdk } from "../sessions.ts";
 test(
   "actual SDK worker stays alive idle, persists assignment/chat receipt, stops and resumes own history (loopback fake model only)",
   { timeout: 20000 },
@@ -68,6 +69,25 @@ test(
       cacheWarming: "off",
       retry: { enabled: false },
     });
+    // A normal installed plugin may initialize a renderer even in headless
+    // mode. Exercise the public theme API during session_start like token-speed.
+    await fs.mkdir(join(agentDir, "extensions"), { recursive: true });
+    await fs.writeFile(
+      join(agentDir, "extensions", "theme-user.ts"),
+      `
+      import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+      export default (pi) => pi.on("session_start", () => {
+        const theme = getMarkdownTheme();
+        if (typeof theme.heading !== "function") throw Error("theme missing");
+        pi.appendEntry("theme-plugin-ready", { ready: true });
+      });
+    `,
+    );
+    if (process.env.PI_SWARM_TEST_PLUGIN)
+      await fs.symlink(
+        process.env.PI_SWARM_TEST_PLUGIN,
+        join(agentDir, "extensions", "installed-plugin.ts"),
+      );
     const prior = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = agentDir;
     t.after(() => {
@@ -75,6 +95,17 @@ test(
       else process.env.PI_CODING_AGENT_DIR = prior;
     });
     const b = await child(root, { context: "clean" });
+    // Inherited histories may contain another agent's assignment. Bootstrap
+    // must key its one-time task delivery by this agent, not customType alone.
+    const copied = (await sdk()).SessionManager.open(
+      root.path("agents", b.actor, "session.jsonl"),
+    );
+    copied.appendCustomMessageEntry(
+      "pi-swarm-assignment",
+      "Earlier parent assignment",
+      true,
+      { agent_id: root.actor },
+    );
     const l = await launch(root, b);
     let task = supervise(workerArgs(root.dir, b.actor, l));
     t.after(async () => {
@@ -149,7 +180,21 @@ test(
       }
     });
     const history = await fs.readFile(sessionPath, "utf8");
-    assert.equal(history.split("pi-swarm-assignment").length - 1, 1);
+    const persisted = history
+      .trim()
+      .split("\n")
+      .map((x) => JSON.parse(x));
+    assert.equal(
+      persisted.filter(
+        (e) =>
+          e.customType === "pi-swarm-assignment" &&
+          e.details?.agent_id === b.actor,
+      ).length,
+      1,
+    );
+    assert.equal(history.split("pi-swarm-resumed").length - 1, 1);
+    assert.equal(history.split("theme-plugin-ready").length - 1, 2);
+    assert(history.includes("do not repeat completed assignments"));
     await root.stop();
     await task;
   },

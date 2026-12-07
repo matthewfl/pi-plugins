@@ -12,6 +12,8 @@ export function createSwarmDashboard(options, ui) {
     namespace,
     initial,
     initialAgent,
+    initialTab = "agents",
+    loadChannelDetails,
     now = Date.now,
     timers = globalThis,
   } = options;
@@ -44,6 +46,7 @@ export function createSwarmDashboard(options, ui) {
           : ms < 3600000
             ? `${Math.floor(ms / 60000)}m`
             : `${Math.floor(ms / 3600000)}h`;
+  let tab = initialTab;
   let snapshot = initial,
     selectedId = initialAgent,
     selectedIndex = 0,
@@ -66,9 +69,22 @@ export function createSwarmDashboard(options, ui) {
   const requestRender = () => {
     if (!closed) tui.requestRender();
   };
-  const all = () => snapshot.agents ?? [];
+  const all = () =>
+    tab === "channels"
+      ? (snapshot.channels ?? []).map((c) => ({
+          ...c,
+          channel: true,
+          agent_id: `#${c.name}`,
+          status_text: c.status,
+          assignment: c.description,
+          execution: `${c.members?.length ?? 0} members`,
+          participation: "participating",
+          launch_location: "",
+          pending_messages: c.message_count ?? 0,
+        }))
+      : (snapshot.agents ?? []);
   const label = (id) => {
-    const a = all().find((a) => a.agent_id === id);
+    const a = (snapshot.agents ?? []).find((a) => a.agent_id === id);
     return a ? `${clean(a.name)} · ${id.slice(0, 8)}` : id ? clean(id) : "—";
   };
   function filtered() {
@@ -77,12 +93,16 @@ export function createSwarmDashboard(options, ui) {
       .toLocaleLowerCase()
       .split(/\s+/)
       .filter(Boolean);
-    return all().filter((a) =>
-      terms.every((term) =>
-        `${a.name} ${a.agent_id} ${a.status_text} ${a.assignment} ${a.execution} ${a.launch_location}`
-          .toLocaleLowerCase()
-          .includes(term),
-      ),
+    return all().filter(
+      (a) =>
+        (a.channel &&
+          a.search_match &&
+          snapshot.channel_query === input.getValue()) ||
+        terms.every((term) =>
+          `${a.name} ${a.agent_id} ${a.status_text} ${a.assignment} ${a.execution} ${a.launch_location}`
+            .toLocaleLowerCase()
+            .includes(term),
+        ),
     );
   }
   function selection() {
@@ -98,22 +118,35 @@ export function createSwarmDashboard(options, ui) {
   function focusInput() {
     input.focused = focused && searching;
   }
-  async function readDetails(force = false) {
+  async function readDetails(force = false, more = false) {
     const a = selection();
     if (
       !a ||
-      !loadDetails ||
+      !(a.channel ? loadChannelDetails : loadDetails) ||
       detailPending.has(a.agent_id) ||
       (!force && detailCache.has(a.agent_id))
     )
       return;
     const id = a.agent_id;
+    const query = input.getValue();
     detailPending.add(id);
     detailErrors.delete(id);
     requestRender();
     try {
-      const result = await loadDetails(id);
-      if (!closed) detailCache.set(id, result);
+      const previous = more ? detailCache.get(id) : undefined;
+      const result = a.channel
+        ? await loadChannelDetails(a.name, query, previous?.next_sequence ?? 0)
+        : await loadDetails(id);
+      if (!closed && (!a.channel || query === input.getValue()))
+        detailCache.set(
+          id,
+          previous
+            ? {
+                ...result,
+                messages: [...previous.messages, ...result.messages],
+              }
+            : result,
+        );
     } catch (e) {
       if (!closed) detailErrors.set(id, clean(e.message));
     } finally {
@@ -126,14 +159,19 @@ export function createSwarmDashboard(options, ui) {
     if (inFlight) return inFlight;
     requestRender();
     inFlight = Promise.resolve()
-      .then(load)
+      .then(() =>
+        load({ channelQuery: tab === "channels" ? input.getValue() : "" }),
+      )
       .then((result) => {
         if (closed) return;
         snapshot = result;
         updatedAt = now();
         error = "";
         selection();
-        if (detailsMode) void readDetails(true);
+        // Keep paginated channel history stable while metadata refreshes.
+        // Ctrl+R explicitly reloads it; N advances the history cursor.
+        if (detailsMode && (tab !== "channels" || !detailCache.has(selectedId)))
+          void readDetails(true);
       })
       .catch((e) => {
         if (!closed) error = clean(e.message);
@@ -157,6 +195,7 @@ export function createSwarmDashboard(options, ui) {
     done(undefined);
   }
   function stateOf(a) {
+    if (a.channel) return { text: a.execution, tone: "muted" };
     if (a.diagnostic?.state === "blocked" || a.error)
       return { text: "attention", tone: "error" };
     if (a.participation !== "participating")
@@ -199,7 +238,11 @@ export function createSwarmDashboard(options, ui) {
       return [
         color(
           "muted",
-          input.getValue() ? "No matching agents." : "No agents to inspect.",
+          input.getValue()
+            ? "No matches."
+            : tab === "channels"
+              ? "No channels to inspect."
+              : "No agents to inspect.",
         ),
       ];
     const lines = [
@@ -224,6 +267,37 @@ export function createSwarmDashboard(options, ui) {
       for (const rest of parts.slice(1))
         lines.push(" ".repeat(Math.min(12, key.length)) + color(tone, rest));
     };
+    if (a.channel) {
+      field("Channel", `#${a.name}`);
+      paragraph(a.description || "No description yet.");
+      field("Status", a.status || "—");
+      field("Members", (a.members ?? []).map(label).join(", ") || "None");
+      field("Updated by", label(a.updated_by));
+      if (full) {
+        const detail = detailCache.get(a.agent_id);
+        lines.push(
+          "",
+          color("muted", "Channel history · sender / time / content"),
+        );
+        if (detailErrors.has(a.agent_id))
+          paragraph(detailErrors.get(a.agent_id), "error");
+        else if (detailPending.has(a.agent_id)) paragraph("Loading…", "muted");
+        else if (!detail?.messages?.length)
+          paragraph("No messages match.", "muted");
+        else
+          for (const m of detail.messages) {
+            paragraph(
+              `${m.sender_name_at_send || label(m.sender_agent_id)} · ${clock(m.created_at)} · #${a.name}`,
+              "accent",
+            );
+            paragraph(m.content);
+            lines.push("");
+          }
+        if (detail?.has_more)
+          paragraph("N: load next page · /: search messages", "muted");
+      } else paragraph("Enter to read attributed channel history.", "muted");
+      return lines.map((line) => fit(line, width));
+    }
     const state = stateOf(a);
     field("State", `${state.text} · ${a.participation}`, state.tone);
     paragraph(a.status_text || "No public work status.");
@@ -317,7 +391,18 @@ export function createSwarmDashboard(options, ui) {
       (withInbox ? "  " + pad(inbox, 3) : "") +
       (withStatus ? "  " + status : "");
     const rows = [
-      color("muted", fit(row("AGENT", "STATE", "WORK STATUS", "IN"), width)),
+      color(
+        "muted",
+        fit(
+          row(
+            tab === "channels" ? "CHANNEL" : "AGENT",
+            tab === "channels" ? "MEMBERS" : "STATE",
+            tab === "channels" ? "STATUS" : "WORK STATUS",
+            tab === "channels" ? "MSG" : "IN",
+          ),
+          width,
+        ),
+      ),
     ];
     if (!list.length)
       rows.push(
@@ -326,7 +411,9 @@ export function createSwarmDashboard(options, ui) {
           fit(
             input.getValue()
               ? "No matches. Esc clears the filter."
-              : "No agents in this namespace.",
+              : tab === "channels"
+                ? "No channels in this namespace."
+                : "No agents in this namespace.",
             width,
           ),
         ),
@@ -406,14 +493,17 @@ export function createSwarmDashboard(options, ui) {
         ["stale", (s) => s.text.endsWith("?")],
         ["attention", (s) => s.tone === "error"],
       ];
-      const counts = [
-        `${all().length} agent${all().length === 1 ? "" : "s"}`,
-        `${all().filter((a) => a.agent_id !== snapshot.root).length} workers`,
-        ...buckets
-          .map(([name, test]) => [name, states.filter(test).length])
-          .filter(([, count]) => count)
-          .map(([name, count]) => `${count} ${name}`),
-      ].join(" · ");
+      const counts =
+        tab === "channels"
+          ? `${all().length} channels · public history · Enter searches message content`
+          : [
+              `${all().length} agent${all().length === 1 ? "" : "s"}`,
+              `${all().filter((a) => a.agent_id !== snapshot.root).length} workers`,
+              ...buckets
+                .map(([name, test]) => [name, states.filter(test).length])
+                .filter(([, count]) => count)
+                .map(([name, count]) => `${count} ${name}`),
+            ].join(" · ");
       const escapeHint = input.getValue() ? "Esc clear filter" : "Esc close";
       const help = searching
         ? "Enter applies · Esc clears search"
@@ -465,15 +555,15 @@ export function createSwarmDashboard(options, ui) {
         ? input.render(Math.max(1, inner - 8))[0]
         : clean(input.getValue()) || color("dim", "press / or type to filter");
       const search = color("muted", "Search: ") + query;
+      const tabs = color(
+        "accent",
+        tab === "channels"
+          ? "Agents | [Channels] · Tab switches"
+          : "[Agents] | Channels · Tab switches",
+      );
       const header =
         height >= 14
-          ? [
-              color("accent", counts),
-              color("dim", clean(namespace)),
-              banner,
-              search,
-              rule,
-            ]
+          ? [color("accent", counts), tabs, banner, search, rule]
           : height >= 8
             ? [
                 color("accent", counts),
@@ -526,8 +616,10 @@ export function createSwarmDashboard(options, ui) {
       while (body.length < bodyHeight) body.push("");
       const title = fit(
         detailsMode
-          ? ` Agent details · ${clean(a?.name ?? "no selection")} `
-          : " Swarm ",
+          ? ` ${tab === "channels" ? "Channel" : "Agent"} details · ${clean(a?.name ?? "no selection")} `
+          : tab === "channels"
+            ? " Swarm · Channels "
+            : " Swarm · Agents ",
         width - 4,
       );
       const top =
@@ -564,15 +656,32 @@ export function createSwarmDashboard(options, ui) {
         down = keys.matches(data, "tui.select.down");
       const pgUp = keys.matches(data, "tui.select.pageUp"),
         pgDown = keys.matches(data, "tui.select.pageDown");
-      if (matchesKey(data, "ctrl+r")) {
+      if (matchesKey(data, "tab")) {
+        tab = tab === "agents" ? "channels" : "agents";
+        detailsMode = false;
+        searching = false;
+        selectedId = undefined;
+        selectedIndex = listOffset = detailOffset = 0;
+        input.setValue("");
+        detailCache.clear();
+        focusInput();
+        selection();
+        void refresh();
+      } else if (matchesKey(data, "ctrl+r")) {
         void refresh();
         if (detailsMode) void readDetails(true);
       } else if (searching) {
         if (cancel) {
           input.setValue("");
+          if (tab === "channels") detailCache.clear();
           searching = false;
-        } else if (enter) searching = false;
-        else if (up || down || pgUp || pgDown) {
+        } else if (enter) {
+          searching = false;
+          if (tab === "channels") {
+            detailCache.clear();
+            void refresh();
+          }
+        } else if (up || down || pgUp || pgDown) {
           const list = filtered();
           selection();
           selectedIndex = Math.max(
@@ -598,6 +707,7 @@ export function createSwarmDashboard(options, ui) {
           detailOffset = 0;
         } else if (input.getValue()) {
           input.setValue("");
+          if (tab === "channels") detailCache.clear();
           listOffset = 0;
           selection();
         } else {
@@ -612,6 +722,8 @@ export function createSwarmDashboard(options, ui) {
         searching = true;
         detailsMode = false;
         focusInput();
+      } else if (detailsMode && tab === "channels" && data === "n") {
+        void readDetails(true, true);
       } else if (detailsMode) {
         detailOffset = Math.max(
           0,

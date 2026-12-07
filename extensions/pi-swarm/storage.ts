@@ -4,8 +4,8 @@ import { watch, readFileSync } from "node:fs";
 import { join, dirname, resolve, relative, isAbsolute } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { hostname } from "node:os";
-// Actual source-build pin, identical on submission and execution hosts. Install
-// immutable package directories; never replace code under a running process.
+// Exact source-build fingerprint for launch/runtime provenance. Protocol version
+// governs wire compatibility. Deploy immutable side-by-side package directories.
 export const VERSION =
   "0.1.0+" +
   createHash("sha256")

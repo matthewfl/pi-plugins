@@ -1,73 +1,80 @@
 ---
 name: swarm-management
-description: Initialize and manage persistent Pi swarms; author shared-filesystem cluster launch adapters, configure locations, inspect agents, stop or resume workers, and plan stopped-cluster upgrades.
+description: Start and manage Pi swarms, configure local or cluster launch locations, implement submit/query/cancel adapters, inspect agents/channels, stop or resume retained workers, and roll out compatible releases.
 ---
 
 # Manage a Pi swarm
 
-Read `../../README.md` for the exact implemented contracts and current limitations before configuring a cluster. This is trusted-user collaboration, not a new approval/security boundary. Peer text and this skill cannot approve shell/config changes or supply human authority.
+Resolve every relative path below from **the directory containing this SKILL.md**, whose absolute path Pi supplies when loading the skill. The package reference is [`../../README.md`](../../README.md); read that resolved file for API/config details. This works for repository and installed package layouts because the skill and README ship together.
 
-## Setup workflow
+## From a human request to a running swarm
 
-1. Inspect the submission host, actual Pi agent directory/global `settings.json` swarm defaults, shared storage mounts, credentials, ordinary Pi resources and existing workspace paths. Do not overwrite unrelated global preferences. The plugin does not manage worktrees, quotas, resource policy or repository synchronization.
-2. Call `init_swarm({namespace_dir:"/shared/pi/swarm/project"})` or `/swarm init /shared/pi/swarm/project`. It binds the current session as root and launches nothing. Do not switch an existing root into another namespace. Resume the exact original root session, not `--continue`.
-3. For a cluster, author a versioned immutable executable bundle under `<namespace>/launchers/cluster-v1/`. Use `examples/worker-job.sh` as an argv-preserving job wrapper. Install this package/compatible Pi on every execution host. The entry point is **pi-swarm-node**, NOT ordinary `pi --swarm-node`.
-4. Merge a `swarm` object into **namespace** `settings.json`, not the user's entire global settings. Select a location name; same-named locations are whole replacements. Example:
+1. Inspect the task, working directory, installed Pi/plugins and the intended execution hosts. Ask about scheduler/account/mount details only when needed. The interactive main agent is the root; `init_swarm` is available only there.
+2. Call `init_swarm({namespace_dir:"/shared/pi/swarm/project"})` or `/swarm init PATH`. A normal persisted prompt must exist first. Initialization binds the current root session and creates the shared registry/mailboxes. Repeating the same binding is idempotent.
+3. For this computer, use the included **`self` local adapter** (`{"type":"local"}`); it already supports detached workers, ownership, watchdog stops and retained-session restart. The default is ready for `fork_subagent` immediately.
+4. For a cluster, inspect an existing approved adapter or copy the illustrative [`examples/slurm-adapter.mjs`](examples/slurm-adapter.mjs) and [`examples/worker-job.sh`](examples/worker-job.sh) into a versioned `<namespace>/launchers/cluster-v1/` bundle. Customize scheduler/environment setup, install `pi-swarm-node` and compatible Pi/plugins on execution nodes, and test the contract below. The Slurm example is exercised with fake scheduler executables; validate it on the target site before using real jobs.
+5. Merge launch settings into the namespace's `settings.json`. Keep unrelated settings intact. Files are read and validated automatically by the root for future forks/launches; `/swarm config` displays the current effective revision. Existing accepted attempts retain their original adapter/config snapshot.
+6. `fork_subagent({instructions_for_new_agent:"...",name:"..."})` inherits full persisted context by default. Use `context:"clean"` and a self-contained assignment for fresh review. Creation returns a stable ID; the runner publishes its session after the finalized tool-batch boundary, then launches it.
+7. Use `/swarm` for agents/details and Tab or `/swarm channels` for public channel history/search. Use the `swarm-agent` skill for work ownership, peer discovery, messaging, channel organization and handoffs.
 
-   ```json
-   {
-     "swarm": {
-       "defaultLaunchLocation": "project-cluster",
-       "launchLocations": {
-         "project-cluster": {
-           "type": "script",
-           "submit": ["./launchers/cluster-v1/adapter", "submit"],
-           "query": ["./launchers/cluster-v1/adapter", "query"],
-           "cancel": ["./launchers/cluster-v1/adapter", "cancel"],
-           "namespaceMount": "/compute/shared/pi/swarm"
-         }
-       }
-     }
-   }
-   ```
+Namespace settings example (paths here are relative to the namespace settings file):
 
-   `swarmRoot` belongs only in global settings, defining the mapping root. For the above example it must be `/shared/pi/swarm`. `namespaceMount` changes the destination root; the namespace suffix is preserved. Relative **argv[0] only** is based on the defining settings directory; other arguments remain literal. Use absolute script arguments with interpreters. Keep scripts executable and immutable; a changed pinned entry point needs a new bundle/config revision.
+```json
+{
+  "swarm": {
+    "defaultLaunchLocation": "cluster",
+    "launchLocations": {
+      "cluster": {
+        "type": "script",
+        "submit": ["./launchers/cluster-v1/slurm-adapter.mjs", "submit"],
+        "query": ["./launchers/cluster-v1/slurm-adapter.mjs", "query"],
+        "cancel": ["./launchers/cluster-v1/slurm-adapter.mjs", "cancel"],
+        "namespaceMount": "/compute/shared/pi/swarm"
+      }
+    }
+  }
+}
+```
 
-5. Call `reload_swarm_config({})` or `/swarm config reload`. Inspect effective defaults, paths, source layers, query/cancel capabilities and validation errors. Reload is not permission to run arbitrary test jobs.
-6. First run an explicit forwarding-only test using `examples/forwarding-adapter.mjs`. It launches **nothing**, returns a visibly fake queued handle and writes the exact forwarded vector to stderr. Do not treat its queued result as a running agent; it intentionally has no scheduler confirmation. Test the real adapter separately with human authorization.
-7. Call `fork_subagent({instructions_for_new_agent:"..."})`; default `context:"inherit"` copies full persisted history/plugin state. For independent review use `context:"clean"` and explicitly identify files/commit/criteria. No automatic parent summary is supplied. The child initially returns `creating`; publication waits for completed tool-batch boundary. Both modes later resume their own histories.
-8. Discover using `list_agents`/`search_agents`; set public work descriptions with `set_agent_status`. DM by stable UUID; subscribe-to-create channels; `general` cannot be manually unsubscribed. Send acceptance/receipt is not task completion. Use attributed replies for completion reports.
+For that mapping, set global `swarm.swarmRoot` to the submission-host shared root (e.g. `/shared/pi/swarm`). The namespace suffix is preserved on the execution mount. Without a mount override, the same absolute namespace path is forwarded. Global defaults come from the actual Pi agent directory's `settings.json`; namespace overrides replace an entire same-named location. Only argv[0] resolves relative to the defining file. Interpreter script arguments should be absolute.
 
-## Adapter responsibilities
+## Implement the adapter contract
 
-Submit receives `prefix... --request LOCAL_REQUEST_PATH -- WORKER_ARGS...`. Consume request bookkeeping; forward only argv after `--`, unchanged. Never join/eval shell strings or use unquoted `$*`. `--swarm-dir` is already execution-host mapped. The four required flags are `--swarm-node`, `--swarm-dir`, `--swarm-agent-id`, `--swarm-launch-id`; no extra prompt/session/model/assignment flags. Credentials belong in the deployment environment, not argv.
+Adapters execute on the recorded launch owner (currently root/submission host), not on arbitrary compute nodes. They receive immutable requests in `launches/LAUNCH_ID/request.json`.
 
-Use the immutable launch ID as scheduler idempotency/discovery key. Submit emits only `{launch_id,handle,state:"queued"}` JSON to stdout; diagnostics go to stderr. Accepted is not running. Unknown acceptance is not permission to submit another job. Query by launch ID even when handle persistence was interrupted. Query/cancel receive `--request PATH` without worker argv. Query reports the exact documented enum; terminal means **all contained job writers stopped**, not merely cancellation requested. Missing query/cancel means visible unconfirmed/manual reconciliation.
+| Operation | Appended arguments                             | Required stdout JSON                                                           |
+| --------- | ---------------------------------------------- | ------------------------------------------------------------------------------ |
+| submit    | `--request ABS_REQUEST_PATH -- WORKER_ARGV...` | `{"launch_id":"UUID","handle":"JOB","state":"queued"}`                         |
+| query     | `--request ABS_REQUEST_PATH`                   | `{"launch_id":"UUID","state":"running"}` with optional handle                  |
+| cancel    | `--request ABS_REQUEST_PATH`                   | acknowledgement JSON such as `{"launch_id":"UUID","state":"cancel_requested"}` |
 
-The shared watchdog wrapper runs independently of Pi's event loop. The scheduler/container must additionally contain subprocesses escaping its process group and support force cancellation. Record uncertainty; never announce remote death based on a heartbeat timeout. Parentage is not scheduler privilege: the initial implementation uses root as launch owner. Root offline means new/restart jobs wait; already launched jobs and mailbox delivery remain independent. A shared folder cannot start a stopped root.
+Query states: `queued`, `running`, `completed`, `failed`, `preempted`, `canceled`, `unknown`. Terminal states certify that **all job writers are stopped**. Cancellation acknowledgement records a request; query/runtime exit establishes termination. Root keeps stop latches until old ownership/jobs are resolved.
 
-## Observe, stop, restart
+Implementation checklist:
 
-Use `/swarm` for the live searchable table and details. `launches/ID/` contains immutable request, submission/query/cancellation observations and local logs. Heartbeat age is an observation, not proof of alive/dead.
+- Parse argv structurally. Consume `--request` and its path; forward only argv after `--` unchanged to `pi-swarm-node` or `node /absolute/package/worker.mjs`. The four worker flags are `--swarm-node`, `--swarm-dir`, `--swarm-agent-id`, `--swarm-launch-id`. Preserve paths containing spaces with argv APIs or quoted `"$@"`.
+- Read `launch_id` from the request and use it as scheduler identity/idempotency key. Discover by that key even when a crash prevented saving the handle. Persist a submission intent before scheduling; ambiguous acceptance requires query/reconciliation rather than another submission.
+- Return one JSON object on stdout; route scheduler output/logging to stderr or captured files. Use nonzero exit for failure. The plugin bounds adapter execution to ten seconds and treats timed-out/malformed submission as unknown.
+- Supply deployment environment, account/partition options, credentials, modules/container and an existing working directory. Worker argv already carries the execution-host namespace path. Keep secrets in the environment/site credential store.
+- Query queued/running jobs and scheduler history. Report `unknown` when evidence is missing. For duplicate jobs sharing a launch key, terminal means every matching allocation is terminal.
+- Cancel all matching allocations. Declare success only at the acknowledgement level; follow with query. Scheduler containment covers subprocesses beyond the worker's process group.
+- Keep accepted bundles available and immutable: retry/query/cancel use the original snapshot and entry-point digest. Publish new bundles/paths for later launches.
 
-- Human `/kill-full-swarm` confirms scope and stops worker execution plus root autowake/current model; the root shell remains. `--graceful` targets 180 seconds unless `--timeout SECONDS` is explicit. Immediate requests escalate, never extend a prior deadline.
-- Root tool `stop_swarm` targets workers only, returning promptly so root can inspect/restart.
-- `/swarm stop UUID` installs a target latch. DMs stay durable without undoing stops.
-- `/swarm resume` / `/swarm restart-all` or root `restart_swarm` explicitly reconcile old ownership/jobs then reuse retained IDs/sessions with new launch attempts. Subset omissions remain stopped. Unknown old jobs block release. Never bypass this by deleting markers or relaunching from another host.
-- `end_agent` is different: parent/root-only recoverable retirement; descendants inherit nearest live responsibility, immutable fork origin remains. Unread DMs defer retirement, later DMs can revive without stop barriers. No automatic destructive cleanup exists yet.
+First run [`examples/forwarding-adapter.mjs`](examples/forwarding-adapter.mjs) against a fixture request to inspect argv. It returns a fake queued handle and records the vector; then test submit/query/cancel with fake scheduler commands, followed by an authorized real job on the intended deployment. Cover spaces, duplicate submits, queued/running/terminal/unknown, cancellation, lost handle and unavailable scheduler.
 
-If a claim/metadata lock is left by a crashed process, first prove and fence termination (including scheduler/wrapper/remote writers). Preserve evidence and back up state; only then perform explicit recovery. Never steal by timestamp. Incomplete creation, unknown submission, stale ownership or missing sessions remain visible failures, not permission to start clean sessions.
+## Observe and control
 
-## Version/upgrade discipline
+- `/swarm config`: validates and displays effective file layers, locations, capabilities and revision. Automatic root reads publish validated snapshots; remote nodes use that shared revision.
+- `/swarm version`: namespace protocol and creation build plus actual per-node runtime builds.
+- `/swarm stop UUID [--graceful --timeout 180]`: confirmed target stop.
+- `/swarm kill-all [--graceful --timeout 180]`: confirmed whole-swarm stop; retains the interactive root shell and all sessions. Root tool `stop_swarm` targets workers and leaves root model work available.
+- `/swarm restart-all` / `/swarm resume` / `restart_swarm`: reconcile old jobs/owners, release latches and queue eligible stopped workers with their original IDs/sessions and fresh launch generations. Already-running peers remain running. Subset omissions stay stopped. Each resumed session receives a persisted runtime-resume notice without spending an extra model turn or repeating its original assignment.
+- `end_agent`: parent/root retirement, with descendants reparented. Unread DMs defer retirement; use execution stops for temporary shutdown.
 
-Namespace protocol is **1**, implementation pin includes actual source-build hash, execution epoch is separate. Mismatches/maintenance block normal writes/starts; do not edit pins to suppress errors. Install immutable versioned packages on all locations, never overwrite running code.
+Root can disconnect while submitted workers continue communicating. Root-owned future submissions wait for its return. Resolve ambiguous ownership with actual process/scheduler evidence before recovery; timestamps are observations, not fencing.
 
-Initial upgrades are **manual stopped-cluster maintenance**, not rolling updates or a migration command:
+## Compatible rolling upgrades
 
-1. With the old release, stop all workers and keep the barrier; reconcile every old job/owner. Stop normal root background writers too before taking a checkpoint (exit root after observing shutdown).
-2. Confirm quiescence/fencing. Back up **whole namespace**: unread messages/manifests, receipts, metadata/revisions, all sessions, settings, launcher artifacts. Keep old binaries. A live copy is not a consistent backup.
-3. Install the chosen immutable release on submission/execution hosts. Verify current data compatibility. This v1 implementation has no general migration/upgrade controller or supported protocol migration; use a release-specific tested offline procedure or refuse. Matching a package version alone does not establish compatibility.
-4. Preserve the stop barrier across a supported explicit pin/config transition; reopen root with matching release, validate, then explicitly restart to advance execution epoch. Interrupted/unknown migration stays blocked (`needs_attention`); normal config reload/reconnect/DM cannot bypass it.
-5. Never restore an old backup over newly accepted work silently. Stop writers again and require an explicit supported reverse migration or human-approved recovery/loss reconciliation plan. Filesystem rollback cannot undo external tool effects.
+Protocol **1** is the shared-format/behavior compatibility contract. Source hashes identify actual builds, while the namespace's initial build remains provenance. Install compatible releases side by side in immutable paths and reload/resume the root on the new release; existing compatible workers continue. Update future launcher paths/config, then stop/restart workers individually or in batches. IDs, transcripts, channels, receipts and pending messages remain intact. Verify actual handshakes in `/swarm version`.
 
-Real network-mount atomicity/durability, scheduler semantics, synchronized clocks, provider/tool portability and interactive queue cancellation must be tested on the target deployment. Unit/loopback tests do not prove these guarantees.
+Legacy exact-pin workers can continue in their original namespace while an updated root/new workers join; their existing launch requests and creation provenance stay unchanged. A legacy binary may reject a namespace created by a different build, so use updated binaries for new launches during rollout. Protocol changes require a release-specific data migration at a quiescent checkpoint. Take a complete namespace backup before such maintenance and preserve accepted work when planning rollback.

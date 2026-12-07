@@ -74,6 +74,8 @@ function setup(options = {}) {
       load: options.load ?? (async () => initial),
       loadDetails: options.loadDetails,
       initialAgent: options.initialAgent,
+      initialTab: options.initialTab,
+      loadChannelDetails: options.loadChannelDetails,
       now: () => 1700000000000,
       timers: {
         setInterval(fn) {
@@ -416,4 +418,129 @@ test("detail read failures are visible and manual refresh recovers without closi
   } finally {
     h.component.dispose();
   }
+});
+
+test("channels switch, metadata and message search, attributed history paging and bounded rendering", async () => {
+  const initial = {
+    agents: [agent(0), agent(1)],
+    root: id(0),
+    channels: [
+      {
+        name: "general",
+        description: "Everyone",
+        status: "Coordination",
+        members: [id(0), id(1)],
+      },
+      {
+        name: "results",
+        description: "Review outcomes",
+        status: "Ready",
+        members: [id(1)],
+      },
+    ],
+  };
+  const queries = [],
+    pages = [];
+  const h = setup({
+    initial,
+    load: async ({ channelQuery }) => {
+      queries.push(channelQuery);
+      return {
+        ...initial,
+        channel_query: channelQuery,
+        channels: initial.channels.map((c) => ({
+          ...c,
+          search_match: c.name === "results" && channelQuery === "needle",
+        })),
+      };
+    },
+    loadChannelDetails: async (name, query, after) => {
+      pages.push({ name, query, after });
+      return {
+        messages: [
+          {
+            sender_name_at_send: "reviewer 🐝",
+            created_at: 1700000000000,
+            content: after ? "second needle result" : "first needle result",
+          },
+        ],
+        next_sequence: after ? 20 : 10,
+        has_more: !after,
+      };
+    },
+  });
+  try {
+    h.component.handleInput("\t");
+    await h.component.refresh();
+    assert(h.plain(140).includes("[Channels]"));
+    assert(h.plain(140).includes("general"));
+    for (const rows of [4, 12, 32])
+      for (const width of [1, 8, 24, 80, 160]) {
+        h.tui.terminal.rows = rows;
+        for (const line of h.component.render(width))
+          assert(ui.visibleWidth(line) <= width);
+      }
+    h.tui.terminal.rows = 32;
+    h.component.handleInput("needle");
+    assert(h.plain().includes("No matches"));
+    h.component.handleInput(enter);
+    await h.component.refresh();
+    assert(queries.includes("needle"));
+    assert(h.plain().includes("results"));
+    h.component.handleInput(enter);
+    await new Promise((r) => setImmediate(r));
+    h.component.render(120);
+    h.component.handleInput(end);
+    assert(h.plain(120).includes("reviewer 🐝"));
+    assert(h.plain(120).includes("first needle result"));
+    h.component.handleInput("n");
+    await new Promise((r) => setImmediate(r));
+    h.component.render(120);
+    h.component.handleInput(end);
+    assert(h.plain(120).includes("second needle result"));
+    assert.equal(pages[1].after, 10);
+    await h.component.refresh();
+    await new Promise((r) => setImmediate(r));
+    assert(
+      h.plain(120).includes("second needle result"),
+      "automatic metadata refresh retains browsed history pages",
+    );
+    assert.equal(pages.length, 2);
+    h.component.handleInput("\t");
+    await h.component.refresh();
+    assert(h.plain(140).includes("[Agents]"));
+    assert(h.plain(140).includes("Root controller"));
+  } finally {
+    h.component.dispose();
+  }
+});
+
+test("channel details recover from read errors and ignore late reads after close", async () => {
+  let fail = true,
+    resolveRead;
+  const initial = {
+    agents: [agent(0)],
+    root: id(0),
+    channels: [{ name: "general", members: [id(0)] }],
+  };
+  const h = setup({
+    initial,
+    initialTab: "channels",
+    loadChannelDetails: async () => {
+      if (fail) throw Error("history unavailable");
+      return new Promise((r) => (resolveRead = r));
+    },
+  });
+  h.component.handleInput(enter);
+  await new Promise((r) => setImmediate(r));
+  assert(h.plain().includes("history unavailable"));
+  fail = false;
+  await h.component.refresh();
+  await new Promise((r) => setImmediate(r));
+  h.component.dispose();
+  const before = h.renders;
+  resolveRead({ messages: [{ content: "late" }] });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.renders, before);
+  assert.equal(h.clears, 1);
 });

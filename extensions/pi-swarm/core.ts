@@ -44,8 +44,8 @@ export class Swarm {
       "upgrade_state",
     ]);
     assert(
-      n.protocol_version === 1 && n.implementation_version === VERSION,
-      "Swarm protocol/release mismatch",
+      n.protocol_version === 1 && typeof n.implementation_version === "string",
+      "Swarm protocol/release mismatch: this node supports protocol 1",
     );
     assert(
       n.upgrade_state === "ready",
@@ -370,8 +370,10 @@ export class Swarm {
   async reloadConfig(agentDir) {
     const s = await this.state();
     this.root(s);
-    const cfg = await resolveConfig(agentDir, this.dir),
-      key = uuid();
+    const cfg = await resolveConfig(agentDir, this.dir);
+    if (digest(cfg) === digest(await this.config(s)))
+      return { config_revision: s.config_revision, ...cfg };
+    const key = uuid();
     await atomic(this.path("config", "revisions", `${key}.json`), cfg, {
       exclusive: true,
     });
@@ -380,6 +382,11 @@ export class Swarm {
       s.config_revision = key;
       return { config_revision: key, ...cfg };
     });
+  }
+  async refreshConfig() {
+    // Only the submission/root process reads host-global preferences. Workers
+    // consume its published snapshot; accepted launches keep their original one.
+    if (this.configAgentDir) return this.reloadConfig(this.configAgentDir);
   }
   async config(s = undefined) {
     s ??= await this.state();
@@ -391,6 +398,7 @@ export class Swarm {
     );
   }
   async fork(input, operation) {
+    await this.refreshConfig();
     const mode = input.context ?? "inherit";
     assert(["inherit", "clean"].includes(mode), "Unknown context mode");
     assert(

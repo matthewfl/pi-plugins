@@ -203,7 +203,7 @@ test("version and maintenance changes fail before authoritative writes; stale lo
   const n = await root.pin();
   await atomic(root.path("namespace.json"), {
     ...n,
-    implementation_version: "future",
+    protocol_version: 2,
   });
   await assert.rejects(root.status("bad"), /mismatch/);
   await atomic(root.path("namespace.json"), {

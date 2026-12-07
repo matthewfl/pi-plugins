@@ -99,7 +99,8 @@ export async function supervise(
     await outcome("exited", result);
     await swarm.transaction((s) => {
       const a = s.agents[agent];
-      if (a.launch_id === launch) a.execution = "exited";
+      if (a.launch_id === launch)
+        a.execution = result.code === 0 || result.signal ? "exited" : "failed";
       return null;
     });
     return result;
@@ -112,17 +113,56 @@ export async function supervise(
     await release();
   }
 }
+// A side-by-side worker release selects its own swarm extension while retaining
+// all ordinary discovered plugins. Suppress only duplicate-swarm diagnostics;
+// unrelated registration/load failures still block startup.
+export function selectWorkerExtension(base, expected) {
+  const copies = base.extensions.filter(
+    (e) =>
+      e.tools.has("init_swarm") &&
+      e.tools.has("fork_subagent") &&
+      e.tools.has("send_message") &&
+      e.commands.has("swarm"),
+  );
+  const paths = new Set(copies.map((e) => e.path));
+  const selected = copies.find(
+    (e) => e.resolvedPath === expected || e.path === expected,
+  );
+  if (!selected) throw new Error("Worker's swarm extension was not loaded");
+  return {
+    ...base,
+    extensions: base.extensions.filter(
+      (e) => !paths.has(e.path) || e === selected,
+    ),
+    errors: base.errors.filter((e) => {
+      const match = /^Tool "([^"]+)" conflicts with (.+)$/.exec(e.error);
+      return !(
+        paths.has(e.path) &&
+        match &&
+        paths.has(match[2]) &&
+        selected.tools.has(match[1])
+      );
+    }),
+  };
+}
 export async function runNode(args) {
   const { dir, agent, launch } = parseWorkerArgs(args),
     swarm = new Swarm(dir, agent);
   const { a, r } = await admit(swarm, launch);
   const pi = await sdk();
+  // Headless sessions still load ordinary extensions, including renderers that
+  // access Pi's exported theme during session_start. Match CLI initialization.
+  const settingsManager = pi.SettingsManager.create(r.cwd, pi.getAgentDir());
+  pi.initTheme(settingsManager.getTheme(), false);
+  const extensionPath = fileURLToPath(new URL("./index.ts", import.meta.url));
+  const resolvedExtensionPath = await fs.realpath(extensionPath);
   const resourceLoader = new pi.DefaultResourceLoader({
     cwd: r.cwd,
     agentDir: pi.getAgentDir(),
-    additionalExtensionPaths: [
-      fileURLToPath(new URL("./index.ts", import.meta.url)),
-    ],
+    settingsManager,
+    additionalExtensionPaths: [extensionPath],
+    extensionsOverride: (base) =>
+      selectWorkerExtension(base, resolvedExtensionPath),
     extensionFactories: [
       pi.createCodemodeExtension({ mode: "on" }),
       pi.createToolSearchExtension(),
@@ -140,6 +180,7 @@ export async function runNode(args) {
   const { session } = await pi.createAgentSession({
     cwd: r.cwd,
     resourceLoader,
+    settingsManager,
     sessionManager: manager,
     thinkingLevel: r.thinking,
   });
@@ -183,14 +224,38 @@ export async function runNode(args) {
       .getEntries()
       .some(
         (e) =>
-          e.type === "custom_message" && e.customType === "pi-swarm-assignment",
+          e.type === "custom_message" &&
+          e.customType === "pi-swarm-assignment" &&
+          e.details?.agent_id === agent,
       );
+    if (boot) {
+      const resumed = manager
+        .getEntries()
+        .some(
+          (e) =>
+            e.type === "custom_message" &&
+            e.customType === "pi-swarm-resumed" &&
+            e.details?.launch_id === launch,
+        );
+      if (!resumed) {
+        await admit(swarm, launch);
+        await session.sendCustomMessage(
+          {
+            customType: "pi-swarm-resumed",
+            content: `Swarm runtime resumed. Your agent identity and conversation are retained. Current parent: ${a.parent_agent_id}. Launch generation: ${r.generation}. Review pending messages and incomplete work; do not repeat completed assignments. Load the swarm-agent skill for collaboration guidance.`,
+            display: true,
+            details: { launch_id: launch, generation: r.generation },
+          },
+          { triggerTurn: false },
+        );
+      }
+    }
     if (!boot) {
       await admit(swarm, launch);
       await session.sendCustomMessage(
         {
           customType: "pi-swarm-assignment",
-          content: `Your assignment:\n${a.assignment}\nReport results to your current parent using send_message. Then idle for messages.`,
+          content: `Your assignment:\n${a.assignment}\nLoad the swarm-agent skill. Report results to your current parent using send_message. Then idle for messages.`,
           display: true,
           details: { agent_id: agent },
         },

@@ -175,11 +175,16 @@ test(
           },
         },
       });
-      await session.prompt("/swarm config reload");
+      // File edits become effective for this root's model-issued forks without
+      // an explicit config/reload command.
       await session.prompt("Create both review agents now.");
       const s = await root.state(),
         children = Object.values(s.agents).filter((a) => a.agent_id !== s.root);
       assert.equal(children.length, 2);
+      assert(
+        children.every((a) => a.launch_location === "dry"),
+        "root forks automatically consume current namespace settings",
+      );
       assert.equal(s.agents[s.root].status_text, "sibling finalized");
       const inherit = children.find((a) => a.name === "inherited"),
         clean = children.find((a) => a.name === "fresh");

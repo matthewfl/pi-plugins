@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { sdk } from "../sessions.ts";
 import { json, uuid } from "../storage.ts";
+import { Swarm } from "../core.ts";
 // Load only inside a new SDK runtime, never the host interactive session.
 test("isolated real SDK loads extension, schemas, commands and skill; init/reconnect preserve root", async (t) => {
   const pi = await sdk(),
@@ -136,6 +137,71 @@ test("isolated real SDK loads extension, schemas, commands and skill; init/recon
       },
     };
     await session.extensionRunner.getCommand("swarm").handler("", fakeCtx);
+    const extension = loader
+      .getExtensions()
+      .extensions.find((e) => e.tools.has("subscribe_to_channel"));
+    const call = (name, args) =>
+      extension.tools
+        .get(name)
+        .definition.execute(
+          "ui-" + name,
+          args,
+          undefined,
+          undefined,
+          session.extensionRunner.createContext(),
+        );
+    await call("subscribe_to_channel", {
+      name: "results",
+      subscribe: true,
+      description: "Integration reports",
+    });
+    await call("send_message", {
+      channel: "results",
+      content: "needle: tested result",
+    });
+    const inspector = new Swarm(join(base, "namespace"), n.root_agent_id);
+    const membershipsBefore = (await inspector.state()).channels;
+    await session.extensionRunner.getCommand("swarm").handler("channels", {
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        notify() {},
+        async custom(factory) {
+          const component = await factory(
+            { terminal: { rows: 40 }, requestRender() {} },
+            { fg: (_k, s) => s, bg: (_k, s) => s, bold: (s) => s },
+            {
+              matches: (data, key) =>
+                data === "enter" && key === "tui.select.confirm",
+            },
+            () => {},
+          );
+          try {
+            assert(component.render(140).join("\n").includes("[Channels]"));
+            component.handleInput("needle");
+            component.handleInput("enter");
+            await component.refresh();
+            component.handleInput("enter");
+            await new Promise((r) => setImmediate(r));
+            assert(
+              component
+                .render(140)
+                .join("\n")
+                .includes("needle: tested result"),
+            );
+          } finally {
+            component.dispose();
+          }
+        },
+      },
+    });
+    assert.deepEqual(
+      (await inspector.state()).channels,
+      membershipsBefore,
+      "operator channel browsing/search does not change subscriptions or channel metadata",
+    );
+    assert(!session.extensionRunner.getCommand("kill-full-swarm"));
+    assert(!extension.tools.has("reload_swarm_config"));
     assert.deepEqual(errors, []);
   } finally {
     await session.extensionRunner.emit({

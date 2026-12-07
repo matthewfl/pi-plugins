@@ -134,8 +134,8 @@ export async function admit(swarm, launch) {
     "Launch not active",
   );
   assert(
-    r.protocol_version === 1 && r.implementation_version === VERSION,
-    "Launch release mismatch",
+    r.protocol_version === 1 && typeof r.implementation_version === "string",
+    "Launch protocol mismatch: this node supports protocol 1",
   );
   assert(a.participation === "participating", "Retired worker");
   await swarm.ensureStart(s);
@@ -184,6 +184,7 @@ async function exec(argv, args) {
   });
 }
 export async function serviceLaunches(swarm) {
+  await swarm.refreshConfig();
   const before = await swarm.state();
   for (const a of Object.values(before.agents))
     if (

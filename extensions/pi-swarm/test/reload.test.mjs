@@ -9,7 +9,7 @@ import { scriptedModel, SEED } from "./e2e/scripted-model.mjs";
 const read = async (path) => JSON.parse(await fs.readFile(path, "utf8"));
 
 test(
-  "actual Pi reload refreshes the whole runtime module graph and safely rebinds a recreated root-only namespace",
+  "actual Pi reload upgrades a compatible namespace in place with retained root/session and fresh runtime build",
   { timeout: 20000 },
   async (t) => {
     const base = await fs.mkdtemp(join(tmpdir(), "pi-swarm-reload-")),
@@ -69,8 +69,7 @@ test(
       reload,
       'export default (pi)=>pi.registerCommand("ui-reload-test",{handler:async(_args,ctx)=>{await ctx.reload();}});\n',
     );
-    let allowMismatch = false,
-      success = false;
+    let success = false;
     const client = new RpcProcess({
       executable: piExecutable(),
       args: [
@@ -96,12 +95,6 @@ test(
       },
       logs,
       name: "reload",
-      expectedError: (r) =>
-        allowMismatch &&
-        r.type === "extension_error" &&
-        r.event === "session_start" &&
-        r.extensionPath === join(bundle, "index.ts") &&
-        r.error.includes("protocol/release mismatch"),
     });
     try {
       const initial = (await client.request("get_state")).data;
@@ -113,14 +106,6 @@ test(
         join(bundle, "dashboard.ts"),
         "\n// Simulated presentation edit for the reload regression.\n",
       );
-      allowMismatch = true;
-      await client.prompt("/ui-reload-test");
-      allowMismatch = false;
-      assert.equal(
-        client.expectedErrors.length,
-        1,
-        "fresh source-build pin must reject the old namespace after reload",
-      );
       const owner = join(
         namespace,
         "agents",
@@ -128,7 +113,13 @@ test(
         "runtime",
         "owner",
       );
-      await assert.rejects(fs.access(owner), (e) => e.code === "ENOENT");
+      const oldOwner = await read(join(owner, "owner.json"));
+      await client.prompt("/ui-reload-test");
+      assert.notEqual(
+        (await read(join(owner, "owner.json"))).token,
+        oldOwner.token,
+        "reload releases the previous session owner before reacquiring",
+      );
       assert.equal(
         (await read(join(namespace, "namespace.json"))).implementation_version,
         old.implementation_version,
@@ -143,15 +134,10 @@ test(
       assert.equal(Object.keys(state.agents).length, 1);
       assert.equal(state.agents[state.root].launch_id, null);
       await fs.access(initial.sessionFile);
-      await fs.rm(namespace, { recursive: true });
+      await client.prompt("/swarm config");
       await client.prompt("/swarm init " + namespace);
       const current = await read(join(namespace, "namespace.json"));
-      assert.notEqual(
-        current.implementation_version,
-        old.implementation_version,
-        "module source hash must actually reload",
-      );
-      assert.notEqual(current.root_agent_id, old.root_agent_id);
+      assert.equal(current.root_agent_id, old.root_agent_id);
       assert.equal(current.root_session_id, old.root_session_id);
       const handshake = await read(
         join(
@@ -162,11 +148,12 @@ test(
           "handshake.json",
         ),
       );
-      assert.equal(
+      assert.notEqual(
         handshake.implementation_version,
         current.implementation_version,
-        "Swarm, storage and extension must use one fresh module graph",
+        "fresh running build coexists with namespace creation provenance",
       );
+      assert.equal(handshake.protocol_version, current.protocol_version);
       assert.equal(
         (await client.request("get_state")).data.sessionFile,
         initial.sessionFile,
