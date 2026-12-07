@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { sdk, snapshot, deliveredIds, attributed } from "../sessions.mjs";
-import { atomic, uuid } from "../storage.mjs";
+import { sdk, snapshot, deliveredIds, attributed } from "../sessions.ts";
+import { atomic, uuid } from "../storage.ts";
 import { fixture } from "./helpers.mjs";
 test("real installed SessionManager: full copy preserves abandoned branches/plugin state/current leaf and finalized tool pair; clean leaks none", async (t) => {
   const { root } = await fixture(t),

@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fixture, child, launch } from "./helpers.mjs";
-import { atomic, json, uuid } from "../storage.mjs";
-import { admit } from "../runtime.mjs";
+import { atomic, json, uuid } from "../storage.ts";
+import { admit } from "../runtime.ts";
 
 test("late lock-independent stop publication cannot be lost behind a concurrent restart epoch transition", async (t) => {
   const { root } = await fixture(t),

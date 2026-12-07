@@ -3,15 +3,15 @@ import * as fs from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { pathToFileURL } from "node:url";
-import { Swarm } from "./core.mjs";
+import { Swarm } from "./core.ts";
 import {
   parseWorkerArgs,
   admit,
   claimRuntime,
   deadlineFor,
-} from "./runtime.mjs";
-import { sdk } from "./sessions.mjs";
-import { atomic, record, inside, VERSION } from "./storage.mjs";
+} from "./runtime.ts";
+import { sdk } from "./sessions.ts";
+import { atomic, record, inside, VERSION } from "./storage.ts";
 export async function supervise(
   args,
   { childCommand, interval = 250, killDelay = 500 } = {},

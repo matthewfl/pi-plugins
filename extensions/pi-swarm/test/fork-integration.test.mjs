@@ -4,9 +4,9 @@ import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
-import { sdk } from "../sessions.mjs";
-import { atomic, json } from "../storage.mjs";
-import { Swarm } from "../core.mjs";
+import { sdk } from "../sessions.ts";
+import { atomic, json } from "../storage.ts";
+import { Swarm } from "../core.ts";
 
 test(
   "real SDK model-issued parallel forks capture finalized sibling tool results at turn_end; clean child contains none of parent state",

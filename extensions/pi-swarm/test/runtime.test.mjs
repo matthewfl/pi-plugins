@@ -4,14 +4,14 @@ import * as fs from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { fixture, child, launch, until } from "./helpers.mjs";
-import { atomic, claim, json } from "../storage.mjs";
+import { atomic, claim, json } from "../storage.ts";
 import {
   parseWorkerArgs,
   workerArgs,
   admit,
   claimRuntime,
   serviceLaunches,
-} from "../runtime.mjs";
+} from "../runtime.ts";
 import { supervise } from "../worker.mjs";
 test("strict four flags, wrong agent, stale launch, maintenance and duplicate ownership", async (t) => {
   const { root } = await fixture(t),
@@ -130,7 +130,7 @@ test("script launcher forwards exact argv with spaces, coalesces requests, leave
 });
 test("independent Node processes serialize revisions without lost status updates", async (t) => {
   const { root } = await fixture(t);
-  const core = fileURLToPath(new URL("../core.mjs", import.meta.url));
+  const core = fileURLToPath(new URL("../core.ts", import.meta.url));
   const children = await Promise.all(
     Array.from({ length: 5 }, () => child(root)),
   );

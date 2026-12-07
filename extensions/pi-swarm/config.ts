@@ -1,7 +1,8 @@
+// @ts-nocheck — runtime modules are exercised by the Node test suite.
 import * as fs from "node:fs/promises";
 import { resolve, join, isAbsolute, relative } from "node:path";
 import { homedir } from "node:os";
-import { assert, optional, digest, record } from "./storage.mjs";
+import { assert, optional, digest, record } from "./storage.ts";
 const fields = (x, allowed) => {
   assert(
     x && typeof x === "object" && !Array.isArray(x),

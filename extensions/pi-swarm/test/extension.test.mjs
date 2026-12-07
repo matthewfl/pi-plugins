@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { sdk } from "../sessions.mjs";
-import { json, uuid } from "../storage.mjs";
+import { sdk } from "../sessions.ts";
+import { json, uuid } from "../storage.ts";
 // Load only inside a new SDK runtime, never the host interactive session.
 test("isolated real SDK loads extension, schemas, commands and skill; init/reconnect preserve root", async (t) => {
   const pi = await sdk(),
@@ -105,10 +105,15 @@ test("isolated real SDK loads extension, schemas, commands and skill; init/recon
       hasUI: true,
       ui: {
         notify() {},
-        async custom(factory) {
+        async custom(factory, options) {
+          assert.equal(options.overlay, true);
           const component = await factory(
-            { requestRender() {} },
-            {},
+            { terminal: { rows: 30 }, requestRender() {} },
+            {
+              fg: (_key, text) => text,
+              bg: (_key, text) => text,
+              bold: (text) => text,
+            },
             {
               matches: (data, key) =>
                 data === "escape" && key === "tui.select.cancel",
@@ -120,8 +125,9 @@ test("isolated real SDK loads extension, schemas, commands and skill; init/recon
               for (const line of component.render(width))
                 assert(visibleWidth(line) <= width);
             component.handleInput("z");
-            component.handleInput("\\x7f");
-            component.handleInput("escape");
+            component.handleInput("\x7f");
+            component.handleInput("escape"); // Leave search first.
+            component.handleInput("escape"); // Then close the dashboard.
             assert(closed);
           } finally {
             component.dispose();

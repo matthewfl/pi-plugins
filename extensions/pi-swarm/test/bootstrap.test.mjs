@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { fixture, child, launch } from "./helpers.mjs";
-import { atomic, json } from "../storage.mjs";
-import { workerArgs } from "../runtime.mjs";
+import { atomic, json } from "../storage.ts";
+import { workerArgs } from "../runtime.ts";
 import { supervise } from "../worker.mjs";
 test(
   "worker fails closed before model work if a required resource cannot load; ownership is released after actual exit",

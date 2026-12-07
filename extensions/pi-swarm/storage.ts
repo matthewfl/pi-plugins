@@ -1,3 +1,4 @@
+// @ts-nocheck — runtime modules are exercised by the Node test suite.
 import * as fs from "node:fs/promises";
 import { watch, readFileSync } from "node:fs";
 import { join, dirname, resolve, relative, isAbsolute } from "node:path";
@@ -10,13 +11,14 @@ export const VERSION =
   createHash("sha256")
     .update(
       [
-        "storage.mjs",
-        "config.mjs",
-        "core.mjs",
-        "sessions.mjs",
-        "runtime.mjs",
+        "storage.ts",
+        "config.ts",
+        "core.ts",
+        "sessions.ts",
+        "runtime.ts",
         "worker.mjs",
         "index.ts",
+        "dashboard.ts",
       ]
         .map((name) => readFileSync(new URL(name, import.meta.url), "utf8"))
         .join("\n"),

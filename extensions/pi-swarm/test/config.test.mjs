@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
-import { resolveConfig, mappedNamespace, checkArtifacts } from "../config.mjs";
-import { atomic } from "../storage.mjs";
+import { resolveConfig, mappedNamespace, checkArtifacts } from "../config.ts";
+import { atomic } from "../storage.ts";
 import { fixture } from "./helpers.mjs";
 test("two-layer precedence, whole location replacement, literal args, pinned executable", async (t) => {
   const { base, dir, agentDir } = await fixture(t);

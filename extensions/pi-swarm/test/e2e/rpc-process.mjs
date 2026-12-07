@@ -24,7 +24,9 @@ export function piExecutable() {
 // Deliberately speaks the public JSONL protocol, not AgentSession or extension
 // internals. Only LF is framing: U+2028/U+2029 inside JSON are ordinary data.
 export class RpcProcess {
-  constructor({ executable, args, cwd, env, logs, name }) {
+  constructor({ executable, args, cwd, env, logs, name, expectedError }) {
+    this.expectedError = expectedError;
+    this.expectedErrors = [];
     this.records = [];
     this.pending = new Map();
     this.confirmations = [];
@@ -158,7 +160,8 @@ export class RpcProcess {
         record.message?.role === "assistant" &&
         record.message.stopReason === "error")
     ) {
-      this.fail(new Error(`Pi runtime error: ${JSON.stringify(record)}`));
+      if (this.expectedError?.(record)) this.expectedErrors.push(record);
+      else this.fail(new Error(`Pi runtime error: ${JSON.stringify(record)}`));
     }
   }
   async write(record) {

@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
-import { Swarm } from "../core.mjs";
-import { atomic, json, claim, uuid, inside, VERSION } from "../storage.mjs";
+import { Swarm } from "../core.ts";
+import { atomic, json, claim, uuid, inside, VERSION } from "../storage.ts";
 import { fixture, child, launch } from "./helpers.mjs";
 
 test("init binding, root checkpoint and conflict are explicit", async (t) => {

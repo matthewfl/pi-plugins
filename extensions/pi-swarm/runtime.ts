@@ -1,8 +1,9 @@
+// @ts-nocheck — runtime modules are exercised by the Node test suite.
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { Swarm } from "./core.mjs";
+import { Swarm } from "./core.ts";
 import {
   atomic,
   json,
@@ -17,8 +18,8 @@ import {
   inside,
   claim,
   outcomeRecord,
-} from "./storage.mjs";
-import { mappedNamespace, checkArtifacts } from "./config.mjs";
+} from "./storage.ts";
+import { mappedNamespace, checkArtifacts } from "./config.ts";
 export function deadlineFor(
   controls,
   wallNow,

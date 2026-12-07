@@ -1,9 +1,10 @@
+// @ts-nocheck — runtime modules are exercised by the Node test suite.
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { realpathSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { assert } from "./storage.mjs";
+import { assert } from "./storage.ts";
 export async function sdk() {
   let entry, resolved;
   try {
@@ -80,7 +81,7 @@ export function checkpoint(manager) {
       .join("\n") + "\n"
   );
 }
-export function deliveredIds(manager) {
+export function deliveredIds(manager): Set<string> {
   return new Set(
     manager
       .getEntries()

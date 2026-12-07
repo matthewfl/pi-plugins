@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
-import { atomic, json, rescan } from "../storage.mjs";
+import { atomic, json, rescan } from "../storage.ts";
 import { fixture, until } from "./helpers.mjs";
 test("atomic publication exposes complete JSON, exclusive records never overwrite, temp files ignored", async (t) => {
   const { dir } = await fixture(t),

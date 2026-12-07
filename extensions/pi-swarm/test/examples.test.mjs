@@ -6,8 +6,8 @@ import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fixture } from "./helpers.mjs";
-import { atomic, json, uuid } from "../storage.mjs";
-import { workerArgs } from "../runtime.mjs";
+import { atomic, json, uuid } from "../storage.ts";
+import { workerArgs } from "../runtime.ts";
 const run = promisify(execFile);
 test("shipped job wrapper preserves exact worker argv through PATH entry point (including spaces)", async (t) => {
   const { base, dir } = await fixture(t),

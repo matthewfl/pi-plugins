@@ -1,9 +1,9 @@
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Swarm } from "../core.mjs";
-import { resolveConfig } from "../config.mjs";
-import { uuid, atomic, VERSION } from "../storage.mjs";
+import { Swarm } from "../core.ts";
+import { resolveConfig } from "../config.ts";
+import { uuid, atomic, VERSION } from "../storage.ts";
 export async function fixture(t) {
   const base = await fs.mkdtemp(join(tmpdir(), "pi-swarm-test-"));
   t.after(() => fs.rm(base, { recursive: true, force: true }));

@@ -4,8 +4,8 @@ import * as fs from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { fixture, child, launch, until } from "./helpers.mjs";
-import { atomic, json } from "../storage.mjs";
-import { workerArgs } from "../runtime.mjs";
+import { atomic, json } from "../storage.ts";
+import { workerArgs } from "../runtime.ts";
 import { supervise } from "../worker.mjs";
 test(
   "actual SDK worker stays alive idle, persists assignment/chat receipt, stops and resumes own history (loopback fake model only)",

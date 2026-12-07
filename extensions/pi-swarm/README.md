@@ -12,11 +12,25 @@ Tools: `init_swarm`, `reload_swarm_config`, `fork_subagent`, `list_agents`, `sea
 
 Commands:
 
-- `/swarm` or `/swarm agents`: refreshing searchable agent table (non-TUI: structured notification).
+- `/swarm` or `/swarm agents`: live, searchable dashboard overlay (non-TUI: structured notification).
 - `/swarm inspect ID`, `/swarm version`, `/swarm config`, `/swarm config reload`.
 - `/swarm stop ID [--graceful] [--timeout 180]`: confirmed user action, target stop latch, no retirement.
 - `/kill-full-swarm [--graceful] [--timeout 180]`: confirmed user action; stops root model/autowake but keeps shell. Root `stop_swarm` targets workers only.
 - `/swarm resume`, `/swarm restart-all`: explicit root-authorized restart after old executions are confirmed stopped. Tool `restart_swarm({agent_ids:[...]})` supports subsets. Omitted workers remain latched.
+
+### Dashboard navigation
+
+The dashboard uses a compact agent/state/mailbox/work table and a selected-agent pane. Wide terminals show these side by side; narrower ones stack the summary, and very small terminals use a compact layout. Heartbeat age and `running?`/`idle?` distinguish stale or missing observations from confirmed state. Full-swarm barriers, targeted stops, failed refreshes and per-agent diagnostics remain visible without claiming remote processes are dead.
+
+- **Up/Down, PageUp/PageDown, Home/End:** move through agents; selection follows agent identity across live refreshes.
+- **`/`, Ctrl+F, or typing:** search names, IDs, work status, assignments, execution state and location. Pi's Input handles Unicode/editing. Enter applies the filter; Esc clears it without closing the dashboard.
+- **Enter:** open full, wrapped agent details with parent/origin, location/owner, job/heartbeat/mailbox, assignment, session/log paths and recent received messages. Up/Down and page keys scroll; Esc returns to the list instead of dumping raw JSON into chat. `/swarm inspect ID` opens this view directly in TUI mode.
+- **Ctrl+R:** refresh immediately. Polling is serialized; failures retain the last good snapshot and recovery clears the error.
+- **Esc:** return from details, clear an active search/filter, or close the panel. Closing the UI does not stop agents or change lifecycle state. Management actions remain explicit tools/commands, not implicit selection side effects.
+
+The dashboard is read-only. It does not launch a model, open a second writable session, send messages or change stop latches. It uses Pi's current theme and configurable selection keybindings, fits the available terminal cells/height, and releases its timer when closed.
+
+**Development reload note:** dashboard/runtime edits change the exact source-build pin, including `dashboard.ts`. An already initialized namespace stays bound to its previous build. Do not bypass that safety check by silently rewriting `namespace.json` or reload expecting an automatic upgrade. Validate the new build in an isolated namespace first; existing swarms require the explicit stopped-cluster upgrade workflow, or a separately approved new test namespace. UI code changes alone do not modify existing swarm data. Reloadable modules use `.ts` so Pi's loader refreshes their entire dependency graph. Native ESM dependencies can retain stale exports within a running process; an isolated CLI reload regression verifies that edits produce a fresh build pin and release the previous root owner. The standalone `worker.mjs` entry point remains `.mjs` because each worker starts a fresh process.
 
 `end_agent` is parent/root-only recoverable retirement: unread committed DMs defer it; descendants are reparented, origin preserved. DMs revive retired agents only without stop barriers. All agents participate in `general` except retired agents. Own channel posts do not echo. Cleanup deadlines are recorded (>=24h); **automatic destructive collection is deliberately not implemented**.
 
@@ -98,7 +112,7 @@ Initial limitations:
 
 - Single-user trusted POSIX-like filesystem only; hardlink, rename, mkdir and fsync semantics must be tested on the **real shared mount**. Local tests do not establish NFS correctness, crash durability, security or clock synchronization.
 - No auto lock/ownership stealing, automatic destructive cleanup, idle suspension, delegated launch owners, full creation-journal replay, or general migration/upgrade controller. Keep retained state for manual recovery. A restart blocked on unknown old jobs requires another explicit restart call after reconciliation; it does not autonomously release a stop barrier later.
-- Dashboard is a keyboard searchable table/details view, not yet the full tree/action-pane design. Commands/tools provide actions. Non-TUI notifications need a host notification consumer.
+- The dashboard has a responsive table/details view rather than the full tree/action-pane design. Management commands/tools provide actions; inspection stays read-only. Non-TUI notifications need a host notification consumer.
 - Root model abort uses public `ctx.abort`; the interactive host controls its own queue semantics. The worker host explicitly clears queued work, and the external watchdog enforces worker termination. Live root streaming/queue behavior needs validation with the installed UI/extensions.
 - Child runtime loads ordinary project/global resources plus swarm, codemode/tool-search/MCP. CLI-only in-memory plugins/flags, custom prompt flags and process-local plugin objects are not cloned. Persisted plugin entries are copied; external plugin databases and credentials are not. Compute-node workspace/config/extensions must exist. This is not filesystem isolation.
 - Grace deadline enforcement depends on host clocks and scheduler/filesystem availability. Use synchronized clocks. No hard bound is claimed across arbitrary partitions/skew; overdue remote states remain unconfirmed.

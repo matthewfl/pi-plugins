@@ -1,3 +1,4 @@
+// @ts-nocheck — runtime modules are exercised by the Node test suite.
 import * as fs from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
@@ -16,8 +17,8 @@ import {
   digest,
   inside,
   outcomeRecord,
-} from "./storage.mjs";
-import { resolveConfig } from "./config.mjs";
+} from "./storage.ts";
+import { resolveConfig } from "./config.ts";
 export const channelName = (x) => {
   assert(
     typeof x === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(x),

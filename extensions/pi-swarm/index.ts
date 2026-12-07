@@ -5,12 +5,13 @@ import {
   VERSION as PI_VERSION,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import * as DashboardUI from "@earendil-works/pi-tui";
+import { createSwarmDashboard } from "./dashboard.ts";
 import * as fs from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Swarm } from "./core.mjs";
-import { resolveConfig, initializationRoot } from "./config.mjs";
+import { Swarm } from "./core.ts";
+import { resolveConfig, initializationRoot } from "./config.ts";
 import {
   atomic,
   claim,
@@ -21,14 +22,14 @@ import {
   VERSION,
   host,
   optional,
-} from "./storage.mjs";
-import { snapshot, checkpoint, deliveredIds, attributed } from "./sessions.mjs";
+} from "./storage.ts";
+import { snapshot, checkpoint, deliveredIds, attributed } from "./sessions.ts";
 import {
   serviceLaunches,
   serviceStops,
   serviceJobs,
   parseWorkerArgs,
-} from "./runtime.mjs";
+} from "./runtime.ts";
 
 export default function swarmExtension(pi: ExtensionAPI) {
   let swarm: any,
@@ -538,10 +539,10 @@ export default function swarmExtension(pi: ExtensionAPI) {
     creating.clear();
     injecting.clear();
   });
-  async function inspectAgent(agent: string) {
+  async function agentDetails(agent: string) {
     const target = bound(),
-      s = await target.state();
-    const a = s.agents[agent];
+      s = await target.state(),
+      a = s.agents[agent];
     assert(a, "Unknown agent");
     const recent = [];
     for (const manifest of s.sends
@@ -552,114 +553,78 @@ export default function swarmExtension(pi: ExtensionAPI) {
       );
       recent.push(attributed(message));
     }
-    notify(
-      truncateHead(
-        JSON.stringify(
-          {
-            agent: (await target.agents({ search_term: agent, limit: 1 }))
-              .agents[0],
-            session_path: a.root_session_path ?? target.path(a.session_ref),
-            checkpoint_path: target.path(a.session_ref),
-            log_path: a.launch_id
-              ? target.path("launches", a.launch_id, "worker.log")
-              : null,
-            recent_messages: recent,
-          },
-          null,
-          2,
-        ),
-      ).content,
-    );
+    return {
+      agent: (await target.agents({ search_term: agent, limit: 1 })).agents[0],
+      session_path: a.root_session_path ?? target.path(a.session_ref),
+      checkpoint_path: target.path(a.session_ref),
+      log_path: a.launch_id
+        ? target.path("launches", a.launch_id, "worker.log")
+        : null,
+      recent_messages: recent,
+    };
   }
   async function view(ctx: any, details?: string) {
-    const target = bound(),
-      s = await target.state();
-    if (details) {
-      await inspectAgent(details);
-      return;
-    }
+    const target = bound();
     if (ctx.mode !== "tui") {
-      notify(JSON.stringify(await swarm.agents()));
+      notify(
+        truncateHead(
+          JSON.stringify(
+            details ? await agentDetails(details) : await target.agents(),
+            null,
+            2,
+          ),
+        ).content,
+      );
       return;
     }
-    const initial = await target.agents({ limit: Number.MAX_SAFE_INTEGER });
-    const initialStops = await target.allStops(s);
-    await ctx.ui.custom((tui, theme, keys, done) => {
-      let agents = initial.agents as any[],
-        controls = initialStops,
-        closed = false,
-        filter = "",
-        index = 0,
-        error = "";
-      const timer = setInterval(
-        () =>
-          void Promise.all([
-            target.agents({ limit: Number.MAX_SAFE_INTEGER }),
-            target.state().then((s) => target.allStops(s)),
-          ])
-            .then(([r, stops]) => {
-              if (closed) return;
-              agents = r.agents;
-              controls = stops;
-              tui.requestRender();
-            })
-            .catch((e) => {
-              error = e.message;
-              tui.requestRender();
-            }),
-        1000,
+    const load = async () => {
+      const state = await target.state(),
+        result = await target.agents({ limit: Number.MAX_SAFE_INTEGER });
+      const controls = new Map(
+        (await target.allStops(state)).map((c) => [c.request_id, c]),
       );
-      const filtered = () =>
-        agents.filter((a) =>
-          `${a.name} ${a.status_text} ${a.agent_id}`
-            .toLowerCase()
-            .includes(filter.toLowerCase()),
-        );
+      for (const agent of result.agents)
+        for (const control of await target.controls(state, agent.agent_id))
+          controls.set(control.request_id, control);
       return {
-        render(width) {
-          const list = filtered();
-          return [
-            `Swarm ${VERSION} | ${list.length} agents | filter: ${filter}`,
-            controls.length
-              ? `STOPPED/STOPPING | ${controls.some((c) => c.mode === "immediate") ? "immediate" : `graceful deadline ${new Date(Math.min(...controls.map((c) => c.deadline))).toISOString()}`} | explicit resume required`
-              : "No full-swarm stop barrier",
-            "↑/↓ select · Enter inspect · Esc close · type to search",
-            ...list
-              .slice(Math.max(0, index - 8), index + 12)
-              .map(
-                (a: any) =>
-                  `${a === list[index] ? ">" : " "} ${a.name} ${a.agent_id.slice(0, 8)} | ${a.participation}/${a.execution} | ${a.launch_location} | owner ${a.launch_owner_agent_id?.slice(0, 8)} | job ${a.job?.handle ?? a.job?.state ?? "-"} | heartbeat ${a.heartbeat_age_ms === null ? "unknown" : Math.round(a.heartbeat_age_ms / 1000) + "s"} | inbox ${a.pending_messages} | ${a.status_text} ${a.error ?? a.diagnostic?.error ?? ""}`,
-              ),
-            error,
-          ].map((x) => truncateToWidth(x, width));
-        },
-        handleInput(data) {
-          if (keys.matches(data, "tui.select.cancel")) {
-            closed = true;
-            clearInterval(timer);
-            done(undefined);
-          } else if (keys.matches(data, "tui.select.up"))
-            index = Math.max(0, index - 1);
-          else if (keys.matches(data, "tui.select.down"))
-            index = Math.min(filtered().length - 1, index + 1);
-          else if (keys.matches(data, "tui.select.confirm")) {
-            const a = filtered()[index];
-            if (a)
-              void inspectAgent(a.agent_id).catch((e) =>
-                notify(e.message, "error"),
-              );
-          } else if (data === "\x7f") filter = filter.slice(0, -1);
-          else if (data.length === 1 && data >= " ") filter += data;
-          index = Math.max(0, Math.min(index, filtered().length - 1));
-          tui.requestRender();
-        },
-        invalidate() {},
-        dispose() {
-          closed = true;
-          clearInterval(timer);
-        },
+        agents: result.agents,
+        root: state.root,
+        latches: state.latches,
+        controls: [...controls.values()],
       };
-    });
+    };
+    const initial = await load();
+    if (details)
+      assert(
+        initial.agents.some((a) => a.agent_id === details),
+        "Unknown agent",
+      );
+    await ctx.ui.custom(
+      (tui, theme, keys, done) =>
+        createSwarmDashboard(
+          {
+            tui,
+            theme,
+            keys,
+            done,
+            initial,
+            load,
+            loadDetails: agentDetails,
+            namespace: target.dir,
+            initialAgent: details,
+          },
+          DashboardUI,
+        ),
+      {
+        overlay: true,
+        overlayOptions: {
+          anchor: "center",
+          width: "95%",
+          maxHeight: "90%",
+          margin: 1,
+        },
+      },
+    );
   }
   pi.registerCommand("swarm", {
     description:

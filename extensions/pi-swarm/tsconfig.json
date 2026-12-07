@@ -4,11 +4,12 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "allowJs": true,
+    "allowImportingTsExtensions": true,
     "checkJs": false,
     "noEmit": true,
     "skipLibCheck": true,
     "strict": false,
     "types": ["node"]
   },
-  "include": ["index.ts", "*.mjs"]
+  "include": ["*.ts", "*.mjs"]
 }

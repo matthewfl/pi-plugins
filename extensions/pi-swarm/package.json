@@ -9,7 +9,7 @@
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:e2e": "node --test test/rpc-e2e.test.mjs",
-    "check": "node --check index.ts && node --check storage.mjs && node --check core.mjs && node --check config.mjs && node --check sessions.mjs && node --check runtime.mjs && node --check worker.mjs && bash -n skills/swarm-management/examples/worker-job.sh",
+    "check": "node --check index.ts && node --check dashboard.ts && node --check storage.ts && node --check core.ts && node --check config.ts && node --check sessions.ts && node --check runtime.ts && node --check worker.mjs && bash -n skills/swarm-management/examples/worker-job.sh",
     "typecheck": "tsc -p tsconfig.json"
   },
   "bin": {
@@ -30,7 +30,7 @@
   },
   "files": [
     "*.mjs",
-    "index.ts",
+    "*.ts",
     "README.md",
     "skills"
   ],

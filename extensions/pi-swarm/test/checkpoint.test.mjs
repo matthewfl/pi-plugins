@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { sdk, checkpoint } from "../sessions.mjs";
-import { atomic } from "../storage.mjs";
+import { sdk, checkpoint } from "../sessions.ts";
+import { atomic } from "../storage.ts";
 import { fixture } from "./helpers.mjs";
 test("root restoration checkpoint preserves exact header, abandoned entries and selected earlier leaf without moving live session", async (t) => {
   const { root } = await fixture(t),

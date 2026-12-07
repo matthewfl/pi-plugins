@@ -2,14 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { fixture, child, launch } from "./helpers.mjs";
-import { atomic, json, claim } from "../storage.mjs";
+import { atomic, json, claim } from "../storage.ts";
 import {
   deadlineFor,
   admit,
   serviceLaunches,
   serviceStops,
   serviceJobs,
-} from "../runtime.mjs";
+} from "../runtime.ts";
 
 test("fake-clock 180s grace retains original monotonic deadline across duplicates, delayed observation and backwards wall-clock jump", () => {
   const c = { mode: "graceful", deadline: 1180000 };
