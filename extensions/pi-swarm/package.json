@@ -1,0 +1,41 @@
+{
+  "name": "@matthewfl/pi-swarm",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Persistent filesystem mailboxes and independent Pi subagents",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check index.ts && node --check storage.mjs && node --check core.mjs && node --check config.mjs && node --check sessions.mjs && node --check runtime.mjs && node --check worker.mjs && bash -n skills/swarm-management/examples/worker-job.sh",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "bin": {
+    "pi-swarm-node": "./worker.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.8.0",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "files": [
+    "*.mjs",
+    "index.ts",
+    "README.md",
+    "skills"
+  ],
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "prettier": "^3.10.2",
+    "typescript": "^7.0.2"
+  }
+}

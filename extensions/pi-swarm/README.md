@@ -1,0 +1,118 @@
+# Pi swarm (initial implementation)
+
+Persistent subagents communicating through a shared filesystem. No broker, SQLite, RPC chat pipe, resource budget, or workspace manager.
+
+## Install / start
+
+Install this directory as a Pi package, or test the extension with `pi -e /absolute/path/to/pi-swarm/index.ts`. Requires Node >=22.19 and a compatible Pi SDK (isolated tests use Pi **1.8.0**). The worker resolves the installed peer SDK, falling back to the installation owning `pi` on PATH (`PI_SWARM_PI` can select that executable).
+
+Load `/skill:swarm-management`, then `/swarm init /shared/pi/swarm/my-namespace` or call `init_swarm`. Initialization does **not** launch anything. If a newly opened root has not persisted a normal conversation yet, send a normal prompt first; init refuses to bind a nonexistent authoritative session. The initial default is detached, host-bound `self` workers. Ask the model to call `fork_subagent` with an assignment; `context` defaults to `inherit`, or use `clean` for an unbiased review. Publication happens after the completed `turn_end` boundary commits, at the next `turn_start` or `agent_settled`, preserving sibling tool results and other plugins' boundary entries. A failed/interrupted creation remains visibly `creating`, not silently reconstructed.
+
+Tools: `init_swarm`, `reload_swarm_config`, `fork_subagent`, `list_agents`, `search_agents`, `set_agent_status`, `send_message`, `subscribe_to_channel`, `set_channel_status`, `search_channels`, `read_channel`, `end_agent`, `stop_swarm`, `restart_swarm`.
+
+Commands:
+
+- `/swarm` or `/swarm agents`: refreshing searchable agent table (non-TUI: structured notification).
+- `/swarm inspect ID`, `/swarm version`, `/swarm config`, `/swarm config reload`.
+- `/swarm stop ID [--graceful] [--timeout 180]`: confirmed user action, target stop latch, no retirement.
+- `/kill-full-swarm [--graceful] [--timeout 180]`: confirmed user action; stops root model/autowake but keeps shell. Root `stop_swarm` targets workers only.
+- `/swarm resume`, `/swarm restart-all`: explicit root-authorized restart after old executions are confirmed stopped. Tool `restart_swarm({agent_ids:[...]})` supports subsets. Omitted workers remain latched.
+
+`end_agent` is parent/root-only recoverable retirement: unread committed DMs defer it; descendants are reparented, origin preserved. DMs revive retired agents only without stop barriers. All agents participate in `general` except retired agents. Own channel posts do not echo. Cleanup deadlines are recorded (>=24h); **automatic destructive collection is deliberately not implemented**.
+
+## Storage / guarantees
+
+Immutable metadata snapshots are committed under an atomic `mkdir` lock with one atomic HEAD publication. Canonical attributed messages and recipient manifests precede the commit; any live process repairs inbox fanout. Recipient ordering comes from committed sequences, not filenames. Temporary files are invisible; publication uses fsync, rename, and hard links for create-only records. Watchers are hints: startup and one-second periodic scans provide delivery/reconciliation.
+
+Receipts follow persisted custom Pi messages. Restart scans raw session delivery IDs to reconcile append-before-receipt crashes. At-least-once receipt semantics do **not** imply exactly-once tool effects. Malformed ordered chat stays on disk, gets no successful receipt, and blocks dependent chat; valid kill controls use an independent path. Runtime diagnostics appear under `agents/ID/runtime/diagnostic.json`.
+
+Only one namespace claim may own a worker session. Root also takes a claim. Locks/claims are **never stolen based on heartbeat age**. Crashed wrappers, SIGKILLed roots, unknown scheduler submissions, and stale locks require manual verified fencing/recovery. Missing receipts, queued jobs and stale observations are not proof of failure or permission to launch duplicates.
+
+The namespace pins protocol 1 and an exact `0.1.0+SOURCE_HASH` build derived from shipped runtime sources. The committed metadata epoch is authoritative; `namespace.json` retains its initialization epoch seed, while `/swarm version` shows the current epoch and actual node handshakes. Workers recheck pins/maintenance/epoch/launch generation before admission and ordinary commits. No migrations, rolling upgrades or silent version coercion. Use immutable installations.
+
+### Root persistence and restoration
+
+The interactive root keeps its **original authoritative Pi session path**; the plugin never moves a live session manager's file. A full namespace checkpoint is written on init, turn starts and agent-settled boundaries. Root binding is persisted in its original session; resume **that exact file**, not `--continue` or a child checkpoint. Workers do not write root's checkpoint or launch another root.
+
+For recovery when the original root session is lost: stop/fence every previous root writer first; back up the namespace; restore the checkpoint to the **recorded original path**, then explicitly resume that file. Checkpoints are completed-turn checkpoints, not synchronous replication of an active turn. Original path and root credentials must remain available on the submission host. This is an explicit root-side restoration strategy, **not** a portable root migration API. On cluster deployments, preferably start the root's original session on shared durable storage.
+
+## Launch configuration
+
+Plugin defaults < `~/.pi/agent/settings.json` (actual Pi agent directory) < `<namespace>/settings.json`, each under `swarm`. The plugin only reads global settings, preserving unrelated fields. Namespace cannot override `swarmRoot`. Each named location replaces the whole same-named global location.
+
+```json
+{
+  "swarm": {
+    "swarmRoot": "/shared/pi/swarm",
+    "defaultLaunchLocation": "self",
+    "launchLocations": {
+      "self": { "type": "local" },
+      "cluster": {
+        "type": "script",
+        "submit": ["/site/swarm-adapter", "submit"],
+        "query": ["/site/swarm-adapter", "query"],
+        "cancel": ["/site/swarm-adapter", "cancel"],
+        "namespaceMount": "/compute/shared/pi/swarm"
+      }
+    }
+  }
+}
+```
+
+Root approves changes with `reload_swarm_config`; remote workers use the approved revision, never their host's personal swarm settings. Per-swarm files omit `swarmRoot`. Relative argv[0] containing `/` resolves from the defining settings directory; bare names use PATH. All remaining arguments stay literal. Interpreter script arguments must be absolute. Entry-point digests pin file-backed adapter commands; PATH tools, interpreters, dependencies and environments remain deployment-managed. Use immutable executable bundles.
+
+Launch owners are conservatively the root in this initial release, including local launches. Child-created forks and offline-worker DMs commit durable `needs_launch` metadata; root's background scanner coalesces/reconciles those records without a model turn. Root offline means **submission waits**; existing detached workers continue. `self` stays bound to root's host. There is no automatic capable-owner delegation or cross-host placement migration.
+
+### Worker entry point (important)
+
+The actual executable is **`pi-swarm-node`**, or `node /absolute/path/to/pi-swarm/worker.mjs`:
+
+```sh
+pi-swarm-node --swarm-node \
+  --swarm-dir '/compute/shared/pi/swarm/my namespace' \
+  --swarm-agent-id UUID --swarm-launch-id UUID
+```
+
+All four flags are mandatory and exclusive; unknown/session-selection/prompt flags fail. These are **not Pi core CLI flags**: `pi --swarm-node` is not implemented. A cluster wrapper must execute this worker entry point, not ordinary `pi`. No `--continue`/fresh-session fallback. Destination mount translation is generated by the root; a namespace outside configured `swarmRoot` cannot be mount-mapped ambiguously.
+
+Script invocation:
+
+```
+submitExecutable prefixArgs... --request SUBMISSION_HOST_REQUEST.json -- WORKER_ARGS...
+queryExecutable  prefixArgs... --request SUBMISSION_HOST_REQUEST.json
+cancelExecutable prefixArgs... --request SUBMISSION_HOST_REQUEST.json
+```
+
+Submit consumes `--request`, forwards **only** argv after `--`, and emits only:
+`{"launch_id":"UUID","handle":"job-id","state":"queued"}` on stdout. Diagnostics go to stderr. Query returns `{ "launch_id":"UUID", "state":"queued|running|completed|failed|preempted|canceled|unknown", "handle":"optional" }`. Cancel returns JSON and remains **unconfirmed** until terminal query or wrapper exit. Query terminal status must mean the entire contained job is no longer capable of writing. An existing ownership claim still blocks restart; scheduler evidence is not automatically used to delete it.
+
+Submit is attempted once per approved launch; interruption/ambiguous acceptance is shown as unknown, never blind-resubmitted. A query adapter should discover by **launch ID**, even if no submission handle was persisted. Without query/cancel, queued/unknown remote jobs may need manual scheduler reconciliation. The initial UI reports observations; it does not provide a dangerous “assume dead” button. Inspect logs and immutable requests under `launches/ID/`.
+
+## Shutdown / recovery limits
+
+A lock-independent durable shutdown marker inhibits forks, launches, autowake and DM revival. Restart releases only the exact markers it reconciled, so a stop published during an epoch transition remains effective. Restart reconciles every old epoch worker before releasing a full barrier. New attempts keep agent/session IDs and get fresh launch IDs/generations; subset omissions stay latched. A late old job fails admission. Stopping does not retire/reparent or delete agents.
+
+Every local/cluster worker has a **separate wrapper watchdog process**. It can TERM/KILL its Pi child process group even when the Pi event loop is stuck. Graceful mode sends wrap-up context and targets the original deadline (default 180s), or exits early when idle/settled. Root can also request cancellation through pinned cluster adapters. Escaped subprocesses, partitioned filesystems, suspended wrappers and unavailable schedulers cannot be claimed killed; a scheduler/container must contain the full job. Cancellation acceptance alone is not exit confirmation.
+
+Initial limitations:
+
+- Single-user trusted POSIX-like filesystem only; hardlink, rename, mkdir and fsync semantics must be tested on the **real shared mount**. Local tests do not establish NFS correctness, crash durability, security or clock synchronization.
+- No auto lock/ownership stealing, automatic destructive cleanup, idle suspension, delegated launch owners, full creation-journal replay, or general migration/upgrade controller. Keep retained state for manual recovery. A restart blocked on unknown old jobs requires another explicit restart call after reconciliation; it does not autonomously release a stop barrier later.
+- Dashboard is a keyboard searchable table/details view, not yet the full tree/action-pane design. Commands/tools provide actions. Non-TUI notifications need a host notification consumer.
+- Root model abort uses public `ctx.abort`; the interactive host controls its own queue semantics. The worker host explicitly clears queued work, and the external watchdog enforces worker termination. Live root streaming/queue behavior needs validation with the installed UI/extensions.
+- Child runtime loads ordinary project/global resources plus swarm, codemode/tool-search/MCP. CLI-only in-memory plugins/flags, custom prompt flags and process-local plugin objects are not cloned. Persisted plugin entries are copied; external plugin databases and credentials are not. Compute-node workspace/config/extensions must exist. This is not filesystem isolation.
+- Grace deadline enforcement depends on host clocks and scheduler/filesystem availability. Use synchronized clocks. No hard bound is claimed across arbitrary partitions/skew; overdue remote states remain unconfirmed.
+- A crashed process leaving an ownership claim intentionally blocks automatic restart. Confirm termination, archive diagnostics and explicitly remove only the verified dead claim/lock while all former writers are fenced. Do not delete unknown claims or rewrite version pins to make errors disappear.
+
+## Tests
+
+```
+npm install
+npm test
+npm run check
+npm run typecheck
+```
+
+Tests use temporary directories, independent Node processes, the installed Pi SDK and a **loopback fake OpenAI-compatible model**. No paid/provider calls, live-session reload, actual cluster jobs or real shared mount are required. They cover full-session/clean replay, finalized fork tool pairs, config replacement/artifact pins, concurrent commits, fanout repair, receipt reconciliation, status/channels/reparenting, stop latches, stale launch rejection, independent stuck-event-loop watchdog, forwarding with spaces, and a real persistent worker's idle/chat/stop/resume path. Real TUI/model/scheduler/shared-filesystem testing is the next step.
+
+Repository regression attempts outside this package currently stop before assertions: `pi-simple-goal` cannot resolve its expected `pi-agent-core/dist/node.js`, and `pi-jtodo` references a missing old Node/Pi installation path. Those unrelated test harnesses were not modified.
