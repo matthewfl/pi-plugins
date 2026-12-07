@@ -420,6 +420,54 @@ test("detail read failures are visible and manual refresh recovers without closi
   }
 });
 
+test("channel tab selects populated room and previews attributed messages/count without opening details", () => {
+  const messages = [
+    {
+      sender_name_at_send: "Alice",
+      created_at: 1700000000000,
+      content: "alpha visible",
+    },
+    {
+      sender_name_at_send: "Bob",
+      created_at: 1700000000001,
+      content: "beta visible",
+    },
+  ];
+  const h = setup({
+    initialTab: "channels",
+    initial: {
+      agents: [agent(0)],
+      root: id(0),
+      channels: [
+        {
+          name: "general",
+          message_count: 0,
+          members: [id(0)],
+          recent_messages: [],
+        },
+        {
+          name: "parser-room",
+          message_count: 2,
+          members: [id(0)],
+          recent_messages: messages,
+        },
+      ],
+    },
+  });
+  try {
+    for (const width of [70, 140]) {
+      const text = h.plain(width);
+      assert(text.includes("alpha visible"));
+      assert(text.includes("beta visible"));
+      assert(text.includes("Alice"));
+      assert(text.includes("Bob"));
+      assert(text.includes("Messages: 2"));
+    }
+  } finally {
+    h.component.dispose();
+  }
+});
+
 test("channels switch, metadata and message search, attributed history paging and bounded rendering", async () => {
   const initial = {
     agents: [agent(0), agent(1)],

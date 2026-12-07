@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { sdk } from "../sessions.ts";
 import { json, uuid } from "../storage.ts";
 import { Swarm } from "../core.ts";
+import { until } from "./helpers.mjs";
 // Load only inside a new SDK runtime, never the host interactive session.
 test("isolated real SDK loads extension, schemas, commands and skill; init/reconnect preserve root", async (t) => {
   const pi = await sdk(),
@@ -137,6 +138,10 @@ test("isolated real SDK loads extension, schemas, commands and skill; init/recon
       },
     };
     await session.extensionRunner.getCommand("swarm").handler("", fakeCtx);
+    assert(
+      closed,
+      "dashboard command must complete its UI assertions, not swallow them as notifications",
+    );
     const extension = loader
       .getExtensions()
       .extensions.find((e) => e.tools.has("subscribe_to_channel"));
@@ -161,6 +166,7 @@ test("isolated real SDK loads extension, schemas, commands and skill; init/recon
     });
     const inspector = new Swarm(join(base, "namespace"), n.root_agent_id);
     const membershipsBefore = (await inspector.state()).channels;
+    let channelVerified = false;
     await session.extensionRunner.getCommand("swarm").handler("channels", {
       mode: "tui",
       hasUI: true,
@@ -178,23 +184,36 @@ test("isolated real SDK loads extension, schemas, commands and skill; init/recon
           );
           try {
             assert(component.render(140).join("\n").includes("[Channels]"));
-            component.handleInput("needle");
-            component.handleInput("enter");
-            await component.refresh();
-            component.handleInput("enter");
-            await new Promise((r) => setImmediate(r));
             assert(
               component
                 .render(140)
                 .join("\n")
                 .includes("needle: tested result"),
+              "channel tab previews actual messages without Enter",
             );
+            component.handleInput("results");
+            component.handleInput("enter");
+            await component.refresh();
+            component.handleInput("enter");
+            await until(
+              () =>
+                component
+                  .render(140)
+                  .join("\n")
+                  .includes("needle: tested result"),
+              2000,
+            );
+            channelVerified = true;
           } finally {
             component.dispose();
           }
         },
       },
     });
+    assert(
+      channelVerified,
+      "channel history assertions must complete (command error notifications cannot count as success)",
+    );
     assert.deepEqual(
       (await inspector.state()).channels,
       membershipsBefore,

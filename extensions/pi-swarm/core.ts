@@ -843,9 +843,30 @@ export class Swarm {
   async searchChannels(q = {}) {
     const s = await this.state();
     const term = (q.search_term ?? "").toLowerCase();
-    const channels = Object.values(s.channels).filter((c) =>
-      `${c.name} ${c.description} ${c.status}`.toLowerCase().includes(term),
-    );
+    const messages =
+      q.search_messages || q.include_history
+        ? await Promise.all(
+            s.sends.map(async (x) => ({
+              ...this.validateMessage(
+                await json(this.path("messages", `${x.message_id}.json`)),
+              ),
+              sequence: x.sequence,
+            })),
+          )
+        : [];
+    const channels = Object.values(s.channels)
+      .filter((c) =>
+        `${c.name} ${c.description} ${c.status}`.toLowerCase().includes(term),
+      )
+      .map((c) => {
+        if (!q.include_history) return c;
+        const history = messages.filter((m) => m.channel_name === c.name);
+        return {
+          ...c,
+          message_count: history.length,
+          recent_messages: history.slice(-3),
+        };
+      });
     const offset = Number(q.cursor ?? 0),
       limit = q.limit ?? 50;
     return {
@@ -855,16 +876,7 @@ export class Swarm {
         : {}),
       ...(q.search_messages
         ? {
-            message_matches: (
-              await Promise.all(
-                s.sends.map(async (x) => ({
-                  ...this.validateMessage(
-                    await json(this.path("messages", `${x.message_id}.json`)),
-                  ),
-                  sequence: x.sequence,
-                })),
-              )
-            )
+            message_matches: messages
               .filter(
                 (m) =>
                   m.channel_name &&

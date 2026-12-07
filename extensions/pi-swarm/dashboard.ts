@@ -1,6 +1,65 @@
 // @ts-nocheck — runtime modules are exercised by the Node test suite.
 // Presentation only: the dashboard receives read-only snapshots/callbacks. It
 // never starts agents, opens writable sessions, sends messages or clears latches.
+export const channelMessageQuery = (query = "") =>
+  /^msg:/i.test(query) ? query.slice(4).trim() : "";
+
+// Shared by the command and live/isolated rendering checks, so message visibility
+// is tested with the actual production data adapter rather than a reconstruction.
+export async function loadSwarmDashboard(target, { channelQuery = "" } = {}) {
+  const state = await target.state();
+  const result = await target.agents({ limit: Number.MAX_SAFE_INTEGER });
+  const controls = new Map(
+    (await target.allStops(state)).map((c) => [c.request_id, c]),
+  );
+  for (const a of result.agents)
+    for (const c of await target.controls(state, a.agent_id))
+      controls.set(c.request_id, c);
+  const search = await target.searchChannels({
+    include_history: true,
+    search_messages: channelQuery.replace(/^msg:/i, "").trim() || undefined,
+    limit: Number.MAX_SAFE_INTEGER,
+  });
+  const hits = new Set(
+    (search.message_matches ?? []).map((m) => m.channel_name),
+  );
+  return {
+    agents: result.agents,
+    channels: search.channels.map((c) => ({
+      ...c,
+      search_match: hits.has(c.name),
+      ...(/^msg:/i.test(channelQuery)
+        ? {
+            recent_messages: (search.message_matches ?? [])
+              .filter((m) => m.channel_name === c.name)
+              .slice(-3),
+          }
+        : {}),
+    })),
+    channel_query: channelQuery,
+    root: state.root,
+    latches: state.latches,
+    controls: [...controls.values()],
+  };
+}
+export async function loadSwarmChannelDetails(
+  target,
+  name,
+  query = "",
+  after_sequence = 0,
+) {
+  const page = await target.readChannel({ name, after_sequence, limit: 100 });
+  const content = channelMessageQuery(query).toLocaleLowerCase();
+  return {
+    ...page,
+    messages: content
+      ? page.messages.filter((m) =>
+          m.content.toLocaleLowerCase().includes(content),
+        )
+      : page.messages,
+  };
+}
+
 export function createSwarmDashboard(options, ui) {
   const {
     tui,
@@ -48,7 +107,13 @@ export function createSwarmDashboard(options, ui) {
             : `${Math.floor(ms / 3600000)}h`;
   let tab = initialTab;
   let snapshot = initial,
-    selectedId = initialAgent,
+    selectedId =
+      initialAgent ??
+      (initialTab === "channels"
+        ? (initial.channels ?? [])
+            .filter((c) => c.message_count > 0)
+            .map((c) => `#${c.name}`)[0]
+        : undefined),
     selectedIndex = 0,
     listOffset = 0,
     detailOffset = 0;
@@ -80,7 +145,7 @@ export function createSwarmDashboard(options, ui) {
           execution: `${c.members?.length ?? 0} members`,
           participation: "participating",
           launch_location: "",
-          pending_messages: c.message_count ?? 0,
+          pending_messages: c.message_count ?? "—",
         }))
       : (snapshot.agents ?? []);
   const label = (id) => {
@@ -93,6 +158,10 @@ export function createSwarmDashboard(options, ui) {
       .toLocaleLowerCase()
       .split(/\s+/)
       .filter(Boolean);
+    if (tab === "channels" && /^msg:/i.test(input.getValue()))
+      return all().filter(
+        (a) => a.search_match && snapshot.channel_query === input.getValue(),
+      );
     return all().filter(
       (a) =>
         (a.channel &&
@@ -269,33 +338,51 @@ export function createSwarmDashboard(options, ui) {
     };
     if (a.channel) {
       field("Channel", `#${a.name}`);
-      paragraph(a.description || "No description yet.");
-      field("Status", a.status || "—");
-      field("Members", (a.members ?? []).map(label).join(", ") || "None");
-      field("Updated by", label(a.updated_by));
-      if (full) {
-        const detail = detailCache.get(a.agent_id);
-        lines.push(
-          "",
-          color("muted", "Channel history · sender / time / content"),
+      field(
+        "Messages",
+        `${a.message_count ?? "—"} · ${a.members?.length ?? 0} members`,
+      );
+      const detail = full
+        ? detailCache.get(a.agent_id)
+        : { messages: a.recent_messages };
+      lines.push(
+        "",
+        color(
+          "muted",
+          full
+            ? "Channel history · sender / time / content"
+            : "Recent messages · Enter full history",
+        ),
+      );
+      if (full && detailErrors.has(a.agent_id))
+        paragraph(detailErrors.get(a.agent_id), "error");
+      else if (full && detailPending.has(a.agent_id))
+        paragraph("Loading…", "muted");
+      else if (!detail?.messages?.length)
+        paragraph(
+          full && channelMessageQuery(input.getValue())
+            ? "No messages match this content search."
+            : "No channel messages yet.",
+          "muted",
         );
-        if (detailErrors.has(a.agent_id))
-          paragraph(detailErrors.get(a.agent_id), "error");
-        else if (detailPending.has(a.agent_id)) paragraph("Loading…", "muted");
-        else if (!detail?.messages?.length)
-          paragraph("No messages match.", "muted");
-        else
-          for (const m of detail.messages) {
-            paragraph(
-              `${m.sender_name_at_send || label(m.sender_agent_id)} · ${clock(m.created_at)} · #${a.name}`,
-              "accent",
-            );
-            paragraph(m.content);
-            lines.push("");
-          }
-        if (detail?.has_more)
-          paragraph("N: load next page · /: search messages", "muted");
-      } else paragraph("Enter to read attributed channel history.", "muted");
+      else
+        for (const m of detail.messages) {
+          paragraph(
+            `${m.sender_name_at_send || label(m.sender_agent_id)} · ${clock(m.created_at)} · #${a.name}`,
+            "accent",
+          );
+          paragraph(m.content);
+          lines.push("");
+        }
+      if (full && detail?.has_more)
+        paragraph("N: load next page · msg:TEXT searches content", "muted");
+      if (full) {
+        lines.push("", color("muted", "Channel metadata"));
+        paragraph(a.description || "No description yet.");
+        field("Status", a.status || "—");
+        field("Members", (a.members ?? []).map(label).join(", ") || "None");
+        field("Updated by", label(a.updated_by));
+      }
       return lines.map((line) => fit(line, width));
     }
     const state = stateOf(a);
@@ -495,7 +582,7 @@ export function createSwarmDashboard(options, ui) {
       ];
       const counts =
         tab === "channels"
-          ? `${all().length} channels · public history · Enter searches message content`
+          ? `${all().length} channels · Enter opens history · msg:TEXT filters message content`
           : [
               `${all().length} agent${all().length === 1 ? "" : "s"}`,
               `${all().filter((a) => a.agent_id !== snapshot.root).length} workers`,
@@ -660,7 +747,12 @@ export function createSwarmDashboard(options, ui) {
         tab = tab === "agents" ? "channels" : "agents";
         detailsMode = false;
         searching = false;
-        selectedId = undefined;
+        selectedId =
+          tab === "channels"
+            ? (snapshot.channels ?? [])
+                .filter((c) => c.message_count > 0)
+                .map((c) => `#${c.name}`)[0]
+            : undefined;
         selectedIndex = listOffset = detailOffset = 0;
         input.setValue("");
         detailCache.clear();

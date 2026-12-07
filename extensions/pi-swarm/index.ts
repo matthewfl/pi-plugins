@@ -6,7 +6,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import * as DashboardUI from "@earendil-works/pi-tui";
-import { createSwarmDashboard } from "./dashboard.ts";
+import {
+  createSwarmDashboard,
+  loadSwarmDashboard,
+  loadSwarmChannelDetails,
+} from "./dashboard.ts";
 import * as fs from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -584,34 +588,7 @@ export default function swarmExtension(pi: ExtensionAPI) {
       );
       return;
     }
-    const load = async ({ channelQuery = "" } = {}) => {
-      const state = await target.state(),
-        result = await target.agents({ limit: Number.MAX_SAFE_INTEGER });
-      const controls = new Map(
-        (await target.allStops(state)).map((c) => [c.request_id, c]),
-      );
-      for (const agent of result.agents)
-        for (const control of await target.controls(state, agent.agent_id))
-          controls.set(control.request_id, control);
-      const channelSearch = await target.searchChannels({
-        search_messages: channelQuery || undefined,
-        limit: Number.MAX_SAFE_INTEGER,
-      });
-      const hits = new Set(
-        (channelSearch.message_matches ?? []).map((m) => m.channel_name),
-      );
-      return {
-        agents: result.agents,
-        channels: channelSearch.channels.map((c) => ({
-          ...c,
-          search_match: hits.has(c.name),
-        })),
-        channel_query: channelQuery,
-        root: state.root,
-        latches: state.latches,
-        controls: [...controls.values()],
-      };
-    };
+    const load = (query = {}) => loadSwarmDashboard(target, query);
     const initial = await load();
     if (details)
       assert(
@@ -632,24 +609,8 @@ export default function swarmExtension(pi: ExtensionAPI) {
             namespace: target.dir,
             initialAgent: details,
             initialTab: tab,
-            loadChannelDetails: async (name, query, after_sequence = 0) => {
-              // Pagination stays in the UI; browsing does not subscribe the root.
-              const page = await target.readChannel({
-                name,
-                after_sequence,
-                limit: 100,
-              });
-              return {
-                ...page,
-                messages: query
-                  ? page.messages.filter((m) =>
-                      m.content
-                        .toLocaleLowerCase()
-                        .includes(query.toLocaleLowerCase()),
-                    )
-                  : page.messages,
-              };
-            },
+            loadChannelDetails: (name, query, after) =>
+              loadSwarmChannelDetails(target, name, query, after),
           },
           DashboardUI,
         ),
