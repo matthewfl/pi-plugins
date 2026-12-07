@@ -109,10 +109,30 @@ Initial limitations:
 ```
 npm install
 npm test
+npm run test:e2e   # just the real CLI/RPC swarm scenario
 npm run check
 npm run typecheck
 ```
 
 Tests use temporary directories, independent Node processes, the installed Pi SDK and a **loopback fake OpenAI-compatible model**. No paid/provider calls, live-session reload, actual cluster jobs or real shared mount are required. They cover full-session/clean replay, finalized fork tool pairs, config replacement/artifact pins, concurrent commits, fanout repair, receipt reconciliation, status/channels/reparenting, stop latches, stale launch rejection, independent stuck-event-loop watchdog, forwarding with spaces, and a real persistent worker's idle/chat/stop/resume path. Real TUI/model/scheduler/shared-filesystem testing is the next step.
+
+### Real CLI/RPC end-to-end test
+
+`test/rpc-e2e.test.mjs` starts the **installed `pi --mode rpc` CLI** as a subprocess and drives JSONL stdin/stdout from a separate Node test process. `test/e2e/rpc-process.mjs` implements LF-only framing, correlated command IDs, streamed events, `agent_settled` waits, confirmation-dialog replies, and orderly EOF shutdown. The only substituted component is the HTTP model endpoint: `test/e2e/scripted-model.mjs` serves real OpenAI-compatible SSE text and fragmented tool calls on a loopback port.
+
+The process topology is the production one: a normal CLI/RPC root plus **two actual detached worker/watchdog pairs**, whose agent sessions use the existing SDK worker host. Workers are not replaced with RPC stubs or mock AgentSessions; they exchange chat through real committed filesystem messages, not RPC. The test then starts a **second normal CLI/RPC root process** to resume the first root's exact session. It does not introduce a different RPC-based worker implementation solely for testing.
+
+The scenario verifies:
+
+- Real model-issued default-inherited and explicit-clean forks, distinct OS worker/watchdog processes, parent bindings, and inherited-only parent history.
+- Real `list_agents`, status, peer ping/pong with sender/reply IDs, public `general` delivery without self-echo, and a built-in `write` tool creating an artifact. Unicode separators and slash-command-like peer content remain literal data.
+- Root exits through RPC stdin EOF while workers continue collaborating; its mailbox retains an unacknowledged report. A fresh CLI root resumes, automatically receives it, and sends an acknowledgment.
+- Human `/kill-full-swarm` confirmation through the RPC UI subprotocol, actual confirmed worker exits without model cooperation, and the root RPC shell remaining usable.
+- Root model calls `restart_swarm`, giving the same agent/session IDs fresh launch IDs, generations and OS processes. Existing transcript entries/receipts remain intact and no assignment/chat is replayed. Normal model-selection bookkeeping on resume is allowed.
+- A second graceful idle stop and final cleanup of every executing test worker/watchdog/root process.
+
+Run from this directory with `npm run test:e2e` (also included in `npm test`). Requires the installed Pi CLI, Node and a POSIX filesystem/process environment; tested with Pi 1.8.0. Set `PI_SWARM_PI=/absolute/path/to/pi` to select another installed executable. The test uses an isolated temporary HOME, agent directory, workspace, session storage and shared namespace, with no inherited provider credentials and automatic network activity disabled. Model HTTP traffic goes only to the local fake endpoint. No modifications/reload of the current Pi session or user's settings are performed.
+
+On failure the sandbox is retained and its path printed, including `logs/model-http.jsonl`, both RPC stdin/stdout/stderr transcripts, real worker launch logs, sessions and namespace state. Set `PI_SWARM_E2E_KEEP=1 npm run test:e2e` to retain successful runs too. Cleanup still stops processes even when artifacts are retained. This is local process/RPC integration coverage, **not** proof of remote scheduler, NFS durability, real-model judgment or terminal rendering behavior.
 
 Repository regression attempts outside this package currently stop before assertions: `pi-simple-goal` cannot resolve its expected `pi-agent-core/dist/node.js`, and `pi-jtodo` references a missing old Node/Pi installation path. Those unrelated test harnesses were not modified.
