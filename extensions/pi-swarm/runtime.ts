@@ -1,5 +1,5 @@
 // @ts-nocheck — runtime modules are exercised by the Node test suite.
-import * as fs from "node:fs/promises";
+import { fs } from "./filesystem.ts";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
@@ -13,10 +13,13 @@ import {
   id,
   uuid,
   host,
+  processScope,
   VERSION,
+  CODE_EXTENSION,
   assert,
   inside,
   claim,
+  recoverDeadClaim,
   outcomeRecord,
 } from "./storage.ts";
 import { mappedNamespace, checkArtifacts } from "./config.ts";
@@ -40,7 +43,10 @@ export function deadlineFor(
   );
 }
 export const workerPath = fileURLToPath(
-  new URL("./worker.mjs", import.meta.url),
+  new URL(
+    CODE_EXTENSION === ".js" ? "./worker.mjs" : "./dist/worker.mjs",
+    import.meta.url,
+  ),
 );
 export function parseWorkerArgs(args) {
   const allowed = [
@@ -109,6 +115,8 @@ export async function admit(swarm, launch) {
       "model",
       "thinking",
       "worker_args",
+      "supervision_protocol",
+      "process_scope",
     ],
   );
   assert(
@@ -235,8 +243,10 @@ export async function serviceLaunches(swarm) {
       const cfg = await swarm.config(s),
         loc = cfg.launchLocations[a.launch_location];
       assert(loc, "Missing location");
-      if (loc.type === "local")
+      if (loc.type === "local") {
         assert(a.launch_host === host, "self belongs to another host");
+        await fs.access(workerPath, fs.constants.R_OK);
+      }
       a.generation++;
       a.launch_id = uuid();
       a.execution = "submitting";
@@ -254,6 +264,8 @@ export async function serviceLaunches(swarm) {
         cwd: a.cwd,
         model: a.model ?? null,
         thinking: a.thinking ?? "medium",
+        supervision_protocol: 1,
+        process_scope: processScope,
         worker_args: workerArgs(
           mappedNamespace(cfg, swarm.dir, loc),
           a.agent_id,
@@ -268,6 +280,7 @@ export async function serviceLaunches(swarm) {
     if (!attempt) continue;
     const { r, loc } = attempt;
     // Durable submitting state means an interrupted submit is never blindly retried.
+    let spawned = false;
     try {
       await swarm.ensureStart(await swarm.state(), r.agent_id);
       let outcome;
@@ -286,6 +299,7 @@ export async function serviceLaunches(swarm) {
           p.once("spawn", resolve);
           p.once("error", reject);
         });
+        spawned = true;
         p.unref();
         await log.close();
         outcome = record("outcome", {
@@ -327,6 +341,18 @@ export async function serviceLaunches(swarm) {
         return null;
       });
     } catch (e) {
+      // Before a local subprocess exists there is no unknown scheduler job.
+      if (loc.type === "local" && !spawned) {
+        await atomic(
+          swarm.path("launches", r.launch_id, "outcome.json"),
+          record("outcome", {
+            launch_id: r.launch_id,
+            state: "failed",
+            error: String(e),
+            observed_at: Date.now(),
+          }),
+        );
+      }
       await atomic(
         swarm.path("launches", r.launch_id, "submission.json"),
         record("outcome", {
@@ -349,7 +375,12 @@ export async function serviceLaunches(swarm) {
 }
 // Script cancellation is requested only by its recorded capable owner, pinned to
 // the original adapter. Acceptance alone never releases a runtime claim.
-export async function serviceStops(swarm) {
+export async function serviceStops(
+  swarm,
+  onError: (e: any, agent?: string) => void = (e) => {
+    throw e;
+  },
+) {
   const s = await swarm.state();
   for (const a of Object.values(s.agents)) {
     if (
@@ -359,51 +390,72 @@ export async function serviceStops(swarm) {
       !a.launch_id
     )
       continue;
-    const controls = await swarm.controls(s, a.agent_id);
-    if (!controls.length && a.participation === "participating") continue;
-    if (
-      controls.length &&
-      !controls.some((c) => c.mode === "immediate" || c.deadline <= Date.now())
-    )
-      continue;
-    const r = await json(swarm.path("launches", a.launch_id, "request.json")),
-      cfg = await json(
-        swarm.path("config", "revisions", `${r.config_revision}.json`),
-      ),
-      loc = cfg.launchLocations[r.location];
-    if (
-      loc.type !== "script" ||
-      !loc.cancel ||
-      (await optional(swarm.path("launches", a.launch_id, "cancel.json")))
-    )
-      continue;
-    const release = await claim(
-      swarm.path("launches", a.launch_id, "cancel-lock"),
-      { actor: swarm.actor },
-      50,
-    );
     try {
-      if (await optional(swarm.path("launches", a.launch_id, "cancel.json")))
-        continue;
-      await checkArtifacts(loc, "cancel");
-      const result = await exec(loc.cancel, [
-        "--request",
-        swarm.path("launches", a.launch_id, "request.json"),
-      ]);
-      await atomic(
-        swarm.path("launches", a.launch_id, "cancel.json"),
-        record("cancel", {
-          result,
-          observed_at: Date.now(),
-          state: "unconfirmed",
-        }),
+      const terminal = await optional(
+        swarm.path("launches", a.launch_id, "outcome.json"),
       );
-    } finally {
-      await release();
+      if (
+        terminal &&
+        ["exited", "failed", "canceled"].includes(
+          outcomeRecord(terminal, a.launch_id).state,
+        )
+      )
+        continue;
+      const controls = await swarm.controls(s, a.agent_id);
+      if (!controls.length && a.participation === "participating") continue;
+      if (
+        controls.length &&
+        !controls.some(
+          (c) => c.mode === "immediate" || c.deadline <= Date.now(),
+        )
+      )
+        continue;
+      const r = await json(swarm.path("launches", a.launch_id, "request.json")),
+        cfg = await json(
+          swarm.path("config", "revisions", `${r.config_revision}.json`),
+        ),
+        loc = cfg.launchLocations[r.location];
+      if (
+        loc.type !== "script" ||
+        !loc.cancel ||
+        (await optional(swarm.path("launches", a.launch_id, "cancel.json")))
+      )
+        continue;
+      const release = await claim(
+        swarm.path("launches", a.launch_id, "cancel-lock"),
+        { actor: swarm.actor },
+        50,
+      );
+      try {
+        if (await optional(swarm.path("launches", a.launch_id, "cancel.json")))
+          continue;
+        await checkArtifacts(loc, "cancel");
+        const result = await exec(loc.cancel, [
+          "--request",
+          swarm.path("launches", a.launch_id, "request.json"),
+        ]);
+        await atomic(
+          swarm.path("launches", a.launch_id, "cancel.json"),
+          record("cancel", {
+            result,
+            observed_at: Date.now(),
+            state: "unconfirmed",
+          }),
+        );
+      } finally {
+        await release();
+      }
+    } catch (e) {
+      onError(e, a.agent_id);
     }
   }
 }
-export async function serviceJobs(swarm) {
+export async function serviceJobs(
+  swarm,
+  onError: (e: any, agent?: string) => void = (e) => {
+    throw e;
+  },
+) {
   const s = await swarm.state();
   for (const a of Object.values(s.agents)) {
     if (
@@ -412,65 +464,115 @@ export async function serviceJobs(swarm) {
       !a.launch_id
     )
       continue;
-    const prior = await optional(
-      swarm.path("launches", a.launch_id, "outcome.json"),
-    );
-    if (prior) outcomeRecord(prior, a.launch_id);
-    if (prior && ["exited", "failed", "canceled"].includes(prior.state))
-      continue;
-    const r = await json(swarm.path("launches", a.launch_id, "request.json")),
-      cfg = await json(
-        swarm.path("config", "revisions", `${r.config_revision}.json`),
-      ),
-      loc = cfg.launchLocations[r.location];
-    if (loc.type !== "script" || !loc.query) continue;
-    await checkArtifacts(loc, "query");
-    const result = await exec(loc.query, [
-      "--request",
-      swarm.path("launches", a.launch_id, "request.json"),
-    ]);
-    assert(
-      result.launch_id === a.launch_id &&
-        [
-          "queued",
-          "running",
-          "completed",
-          "failed",
-          "preempted",
-          "canceled",
-          "unknown",
-        ].includes(result.state),
-      "Malformed query result",
-    );
-    await atomic(
-      swarm.path("launches", a.launch_id, "query.json"),
-      record("query", { result, observed_at: Date.now() }),
-    );
-    if (
-      ["completed", "failed", "preempted", "canceled"].includes(result.state)
-    ) {
-      try {
-        await fs.access(swarm.path("agents", a.agent_id, "runtime", "owner"));
-        continue;
-      } catch (e) {
-        if (e.code !== "ENOENT") throw e;
-      }
-      await atomic(
+    try {
+      const prior = await optional(
         swarm.path("launches", a.launch_id, "outcome.json"),
-        record("outcome", {
-          launch_id: a.launch_id,
-          state: "exited",
-          scheduler_state: result.state,
-          observed_at: Date.now(),
-        }),
       );
-      await swarm.transaction((s) => {
-        if (s.agents[a.agent_id].launch_id === a.launch_id)
-          s.agents[a.agent_id].execution = "exited";
-        return null;
-      });
+      if (prior) outcomeRecord(prior, a.launch_id);
+      if (prior && ["exited", "failed", "canceled"].includes(prior.state))
+        continue;
+      const r = await json(swarm.path("launches", a.launch_id, "request.json")),
+        cfg = await json(
+          swarm.path("config", "revisions", `${r.config_revision}.json`),
+        ),
+        loc = cfg.launchLocations[r.location];
+      if (loc.type === "local") {
+        await reconcileLocalLaunch(swarm, a, r);
+        continue;
+      }
+      if (!loc.query) continue;
+      await checkArtifacts(loc, "query");
+      const result = await exec(loc.query, [
+        "--request",
+        swarm.path("launches", a.launch_id, "request.json"),
+      ]);
+      assert(
+        result.launch_id === a.launch_id &&
+          [
+            "queued",
+            "running",
+            "completed",
+            "failed",
+            "preempted",
+            "canceled",
+            "unknown",
+          ].includes(result.state),
+        "Malformed query result",
+      );
+      await atomic(
+        swarm.path("launches", a.launch_id, "query.json"),
+        record("query", { result, observed_at: Date.now() }),
+      );
+      if (
+        ["completed", "failed", "preempted", "canceled"].includes(result.state)
+      ) {
+        try {
+          await fs.access(swarm.path("agents", a.agent_id, "runtime", "owner"));
+          continue;
+        } catch (e) {
+          if (e.code !== "ENOENT") throw e;
+        }
+        await atomic(
+          swarm.path("launches", a.launch_id, "outcome.json"),
+          record("outcome", {
+            launch_id: a.launch_id,
+            state: "exited",
+            scheduler_state: result.state,
+            observed_at: Date.now(),
+          }),
+        );
+      }
+    } catch (e) {
+      onError(e, a.agent_id);
     }
   }
+}
+export async function reconcileLocalLaunch(swarm, a, request) {
+  if (
+    request.supervision_protocol !== 1 ||
+    a.launch_host !== host ||
+    !processScope ||
+    request.process_scope !== processScope
+  )
+    return false;
+  const submission = await optional(
+    swarm.path("launches", a.launch_id, "submission.json"),
+  );
+  const pid = Number(submission?.handle);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    if (e.code !== "ESRCH") return false;
+  }
+  // This marker is durably published BEFORE spawning the Pi child. Never infer
+  // that a session writer is gone merely from the supervisor PID disappearing.
+  if (await optional(swarm.path("launches", a.launch_id, "admission.json")))
+    return false;
+  const ownerPath = swarm.path("agents", a.agent_id, "runtime", "owner");
+  const owner = await optional(join(ownerPath, "owner.json"));
+  if (
+    owner &&
+    !(await recoverDeadClaim(ownerPath, { pid, launch_id: a.launch_id }))
+  )
+    return false;
+  try {
+    await fs.access(ownerPath);
+    return false;
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  await atomic(
+    swarm.path("launches", a.launch_id, "outcome.json"),
+    record("outcome", {
+      launch_id: a.launch_id,
+      state: "failed",
+      error: "Confirmed local supervisor exit before child admission",
+      observed_at: Date.now(),
+    }),
+  );
+  return true;
 }
 export async function claimRuntime(swarm, launch) {
   await admit(swarm, launch);

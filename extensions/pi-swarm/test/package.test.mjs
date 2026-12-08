@@ -39,7 +39,7 @@ test("npm-style symlinked worker bin actually runs and validates flags instead o
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const bin = join(dir, "pi-swarm-node");
   await fs.symlink(
-    fileURLToPath(new URL("../worker.mjs", import.meta.url)),
+    fileURLToPath(new URL("../dist/worker.mjs", import.meta.url)),
     bin,
   );
   for (const [args, error] of [

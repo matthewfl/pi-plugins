@@ -25,6 +25,7 @@ For A → B → C, retiring B reparents C to A while preserving B as fork origin
   metadata/HEAD
   metadata/revisions/<id>.json     # registry, channels, operations, lifecycle
   metadata/lock/
+  send-order/SEQUENCE.json
   agents/<id>/session.jsonl
   agents/<id>/inbox/<message>.json
   agents/<id>/receipts/<message>.json
@@ -37,13 +38,13 @@ For A → B → C, retiring B reparents C to A while preserving B as fork origin
 
 Mailbox paths exist for retained agents, including queued/stopped/retired identities. Persist namespace-relative references and map the namespace mount when generating worker argv. The root's primary Pi session stays at its original registered path; a namespace checkpoint supports explicit restoration. Workers' authoritative sessions live in the namespace.
 
-Use temporary files on the destination filesystem followed by atomic publication. Complete immutable records become visible together. Short metadata transactions publish a complete new revision then atomically replace HEAD. Session copying, model execution, adapters and fan-out happen outside that lock. Ownership claims prevent concurrent session writers. Recovery requires actual fencing/evidence when ownership is uncertain; timestamps remain observations.
+Use temporary files on the destination filesystem followed by atomic publication. Complete immutable records become visible together. Short metadata transactions publish a complete new revision then atomically replace HEAD for registry/subscription/lifecycle changes. Common sends publish immutable ordered acceptance records without acquiring that lock; per-agent status, receipts and runtime observations are independent files. Session copying, model execution, adapters and fan-out happen outside the metadata lock. Chat/control polling runs separately from scheduler maintenance. Ownership claims prevent concurrent session writers. Complete same-host metadata-lock claims with matching kernel-boot/PID-namespace provenance can be reclaimed after OS-confirmed owner death with an exclusive recovery election. Hostname equality alone is insufficient across containers; runtime claims additionally require launch/containment evidence and foreign/unknown PID domains remain fenced. Timestamps remain observations.
 
 Target deployments validate directory locking, atomic visibility and durability on their shared storage. `fs.watch` supplies latency hints, while periodic serialized rescans and startup reconciliation establish delivery progress even when remote events are missed.
 
 ## 3. Messages and channels
 
-Protocol-1 chat envelopes carry stable random message/operation IDs, attributed sender ID/name, one DM recipient or channel, content, creation time and optional reply reference. Send acceptance commits canonical content plus a recipient snapshot and sequence. Derived inbox files can be repaired after interrupted fan-out. Receipt reconciliation uses persisted Pi delivery IDs to cover append-before-receipt crashes. Receipts establish entry into history; explicit replies establish application-level completion.
+Protocol-1 chat envelopes carry stable random message/operation IDs, attributed sender ID/name, one DM recipient or channel, content, creation time and optional reply reference. Send acceptance commits canonical content plus a sampled committed recipient snapshot and sequence through exclusive immutable `send-order` publication. Stable operation/message IDs coalesce concurrent retries. A sender dying before acceptance cannot hold other senders' progress; old metadata-indexed sends remain readable. Derived inbox files can be repaired after interrupted fan-out. Receipt reconciliation uses persisted Pi delivery IDs to cover append-before-receipt crashes. Receipts establish entry into history; explicit replies establish application-level completion. Peer chat is queued as Pi steering during active runs, before the next provider request after current tools, and triggers a turn when idle.
 
 Retries of the same operation preserve its IDs/result; distinct model tool calls remain distinct operations. Ordered committed deliveries and deduplication support at-least-once delivery. External tool effects remain task-level reconciliation work after interrupted execution.
 
@@ -82,7 +83,7 @@ Relative argv[0] resolves from its defining settings file; bare executables use 
 
 ### Worker CLI
 
-`pi-swarm-node` (or `node /absolute/package/worker.mjs`) accepts:
+`pi-swarm-node` (or `node /absolute/package/dist/worker.mjs`) accepts:
 
 ```text
 --swarm-node
@@ -125,7 +126,7 @@ Commands are grouped under `/swarm`:
 
 `init_swarm` is interactive-root setup; worker processes cannot create another swarm. Root-only `stop_swarm` and `restart_swarm` share lifecycle machinery with human commands. Root tool stop targets workers and retains root control/model work; human kill-all additionally stops root model/autowake activity.
 
-Controls publish durable independent stop markers. Barriers hold forks, launches, wake-ups and DM revival. Receivers/watchdogs handle controls internally; graceful work is bounded by the original default 180-second deadline. Early settled workers exit promptly. Repeated requests preserve the earliest deadline and immediate mode escalates it. Scheduler cancellation is requested by the recorded capable launch owner. Observed cancellation acceptance and confirmed termination are distinct.
+Controls publish durable independent stop markers. Barriers hold forks, launches, wake-ups and DM revival. Receivers/watchdogs handle controls internally; graceful work is bounded by the original default 180-second deadline. Early settled workers exit promptly. Repeated requests preserve the earliest deadline and immediate mode escalates it. Scheduler cancellation is requested by the recorded capable launch owner. Observed cancellation acceptance and confirmed termination are distinct. Per-job cancellation/query errors remain separately attributed and do not delay chat/control polling or prevent other jobs' processing. Terminal jobs skip cancellation. Supervisors publish an admission marker before child creation and persist terminal outcomes independently of metadata transactions. Local pre-admission deaths can be reconciled from matching boot/PID-domain provenance, confirmed recorded supervisor PID absence and no admission marker; an admitted attempt still requires contained writer termination evidence.
 
 Restart preserves identities, sessions, statuses, parentage, subscriptions and locations. The saved stop set identifies eligible workers. Before releasing barriers, reconcile old jobs/session owners; uncertainty remains visible and blocks replacement. Stopped selections get fresh launch IDs/generations; already-running selections remain untouched. Releasing a namespace barrier advances the epoch and subset omissions retain latches. A worker's resume notice refreshes context while preserving its initial assignment and completed work.
 
@@ -151,9 +152,9 @@ Rollout:
 4. Drain/stop and restart workers individually or in batches. Existing compatible nodes continue; replacements resume the same histories.
 5. Verify actual protocol/build handshakes with `/swarm version`.
 
-Legacy exact-pin nodes can continue in their unchanged original namespace while updated nodes join. Legacy binaries may reject newly created namespaces with different provenance; updated binaries provide the rolling-compatible admission behavior for new deployments. Keeping accepted requests and creation provenance unchanged avoids breaking running legacy nodes.
+Mixed builds must implement the namespace's active transport capability. Creation provenance and accepted launch requests remain unchanged; pre-append binaries are replaced during append transport activation rather than kept running against unreadable message records.
 
-A new required field, changed meaning or control behavior requires a declared new protocol and a tested release-specific migration. Migrate at a quiescent checkpoint with a complete namespace backup and retained stop state. Unsupported protocol/maintenance states block ordinary work. Rollback after new accepted work must reconcile it rather than silently discard newer messages/receipts. Pi/plugin session formats remain governed by their own compatibility contracts.
+The explicit `chat_transport: "append-v1"` namespace capability activates append-only common-message operations. Activation preserves existing sends/history and requires old worker owners to be stopped; earlier binaries reject the unfamiliar marker instead of silently missing new sends. Subsequent releases implementing this capability can coexist. A new required field, changed meaning or control behavior otherwise requires a declared new protocol and a tested release-specific migration. Migrate at a quiescent checkpoint with a complete namespace backup and retained stop state. Unsupported protocol/maintenance states block ordinary work. Rollback after new accepted work must reconcile it rather than silently discard newer messages/receipts. Pi/plugin session formats remain governed by their own compatibility contracts.
 
 ## 8. Validation
 

@@ -1,5 +1,5 @@
 // @ts-nocheck — runtime modules are exercised by the Node test suite.
-import * as fs from "node:fs/promises";
+import { fs } from "./filesystem.ts";
 import { join, resolve } from "node:path";
 import {
   atomic,
@@ -42,6 +42,7 @@ export class Swarm {
       "root_session_id",
       "run_epoch",
       "upgrade_state",
+      "chat_transport",
     ]);
     assert(
       n.protocol_version === 1 && typeof n.implementation_version === "string",
@@ -51,9 +52,35 @@ export class Swarm {
       n.upgrade_state === "ready",
       `Swarm maintenance gate: ${n.upgrade_state}`,
     );
+    assert(
+      n.chat_transport === undefined || n.chat_transport === "append-v1",
+      "Unsupported chat transport",
+    );
     return n;
   }
-  async state() {
+  async upgradeTransport() {
+    const n = await this.pin();
+    const s = await this.state({ metadataOnly: true });
+    this.root(s);
+    if (n.chat_transport === "append-v1") return;
+    for (const a of Object.values(s.agents)) {
+      if (a.agent_id === s.root) continue;
+      try {
+        await fs.access(this.path("agents", a.agent_id, "runtime", "owner"));
+      } catch (e) {
+        if (e.code === "ENOENT") continue;
+        throw e;
+      }
+      throw new Error(
+        "Stop and reconcile existing workers before activating append-v1 messaging; retained sessions need no namespace reset",
+      );
+    }
+    await atomic(this.path("namespace.json"), {
+      ...n,
+      chat_transport: "append-v1",
+    });
+  }
+  async state({ metadataOnly = false } = {}) {
     await this.pin();
     const head = (
       await fs.readFile(this.path("metadata", "HEAD"), "utf8")
@@ -140,13 +167,130 @@ export class Swarm {
       for (const a of m.recipients)
         assert(s.agents[id(a)], "Unknown recipient");
     }
+    if (metadataOnly) return s;
+    // Immutable send commits and per-agent status are independent of metadata HEAD.
+    // A crashed lifecycle writer cannot prevent mailbox progress.
+    const commits = new Map();
+    const orderedFiles = (await files(this.path("send-order"))).sort(
+      (a, b) => Number(a.slice(0, -5)) - Number(b.slice(0, -5)),
+    );
+    for (const file of orderedFiles) {
+      const c = envelope(
+        await json(this.path("send-order", file)),
+        "send_commit",
+        [
+          "manifest",
+          "fingerprint",
+          "retirements",
+          "dm_recipient",
+          "created_at",
+        ],
+      );
+      const m = envelope(c.manifest, "send", [
+        "operation_id",
+        "message_id",
+        "sequence",
+        "recipients",
+      ]);
+      id(m.message_id);
+      id(m.operation_id);
+      assert(
+        file === `${m.sequence}.json` &&
+          Number.isSafeInteger(m.sequence) &&
+          Array.isArray(m.recipients),
+        "Malformed send commit",
+      );
+      for (const recipient of m.recipients)
+        assert(s.agents[id(recipient)], "Unknown recipient");
+      const prior = commits.get(m.message_id);
+      if (prior) {
+        assert(prior.fingerprint === c.fingerprint, "Conflicting send commits");
+        continue;
+      }
+      commits.set(m.message_id, c);
+      const existing = s.sends.findIndex((x) => x.message_id === m.message_id);
+      if (existing < 0) s.sends.push(m);
+      else s.sends[existing] = m;
+    }
+    s.sends.sort(
+      (a, b) =>
+        a.sequence - b.sequence || a.message_id.localeCompare(b.message_id),
+    );
+    Object.defineProperty(s, "sendCommits", { value: commits });
+    for (const a of Object.values(s.agents)) {
+      const status = await optional(
+        this.path("agents", a.agent_id, "status.json"),
+      );
+      if (status) {
+        envelope(status, "status", ["agent_id", "text", "updated_at"]);
+        assert(
+          status.agent_id === a.agent_id && typeof status.text === "string",
+          "Malformed status",
+        );
+        a.status_text = status.text;
+        a.status_updated_at = status.updated_at;
+      }
+      const activity = await optional(
+        this.path("agents", a.agent_id, "runtime", "heartbeat.json"),
+      );
+      if (
+        ["queued", "starting", "running", "idle"].includes(a.execution) &&
+        activity &&
+        (activity.launch_id ?? null) === (a.launch_id ?? null) &&
+        ["idle", "running"].includes(activity.execution)
+      )
+        a.execution = activity.execution;
+      if (a.launch_id) {
+        const outcome = await optional(
+          this.path("launches", a.launch_id, "outcome.json"),
+        );
+        if (outcome) {
+          outcomeRecord(outcome, a.launch_id);
+          if (
+            a.execution !== "needs_launch" &&
+            ["exited", "failed", "canceled"].includes(outcome.state)
+          )
+            a.execution =
+              outcome.state === "failed" || (outcome.code && !outcome.signal)
+                ? "failed"
+                : "exited";
+        }
+      }
+      for (const m of s.sends.filter((x) =>
+        x.recipients.includes(a.agent_id),
+      )) {
+        const c = commits.get(m.message_id);
+        if (!c) continue;
+        if (c.dm_recipient) {
+          a.last_dm_at = Math.max(a.last_dm_at ?? 0, c.created_at);
+          if (
+            a.participation === "retired" &&
+            !(a.retired_dm_ids ?? []).includes(m.message_id) &&
+            !(await this.blocked(s, a.agent_id))
+          ) {
+            a.participation = "participating";
+            if (!s.channels.general.members.includes(a.agent_id))
+              s.channels.general.members.push(a.agent_id);
+          }
+        } else if (a.retired_at && c.retirements[a.agent_id] !== a.retired_at) {
+          a.suppressed_deliveries ??= [];
+          if (!a.suppressed_deliveries.includes(m.message_id))
+            a.suppressed_deliveries.push(m.message_id);
+        }
+      }
+    }
     return s;
   }
   async transaction(fn, { operation, input } = {}) {
     await this.pin();
-    const release = await claim(this.path("metadata", "lock"), {
-      actor: this.actor,
-    });
+    const release = await claim(
+      this.path("metadata", "lock"),
+      {
+        actor: this.actor,
+      },
+      2000,
+      { recoverDeadLocal: true },
+    );
     try {
       const s = await this.state();
       const key = operation ? digest(`${this.actor}:${operation}`) : undefined;
@@ -165,7 +309,7 @@ export class Swarm {
       const result = await fn(s);
       if (key) s.operations[key] = { fingerprint: digest(input), result };
       await this.pin();
-      s.sequence++;
+      s.sequence = Math.max(s.sequence, ...s.sends.map((x) => x.sequence)) + 1;
       s.revision = uuid();
       await atomic(
         this.path("metadata", "revisions", `${s.revision}.json`),
@@ -288,6 +432,7 @@ export class Swarm {
           root_session_id: sessionId,
           run_epoch: epoch,
           upgrade_state: "ready",
+          chat_transport: "append-v1",
         }),
         { exclusive: true },
       );
@@ -341,7 +486,7 @@ export class Swarm {
     return c;
   }
   async controls(s = undefined, agent = this.actor) {
-    s ??= await this.state();
+    s ??= await this.state({ metadataOnly: true });
     const result = [];
     for (const file of await files(this.path("shutdown"))) {
       const c = this.controlRecord(await json(this.path("shutdown", file)), s);
@@ -502,12 +647,15 @@ export class Swarm {
   }
   async status(status) {
     assert(typeof status === "string", "Expected status text");
-    return this.transaction((s) => {
-      const a = s.agents[this.actor];
-      a.status_text = status;
-      a.status_updated_at = Date.now();
-      return a;
-    });
+    const s = await this.state(),
+      a = s.agents[this.actor];
+    assert(a && a.participation !== "deleted", "Unbound actor");
+    const updated_at = Date.now();
+    await atomic(
+      this.path("agents", this.actor, "status.json"),
+      record("status", { agent_id: this.actor, text: status, updated_at }),
+    );
+    return { ...a, status_text: status, status_updated_at: updated_at };
   }
   async agents(query = {}) {
     const s = await this.state();
@@ -635,80 +783,116 @@ export class Swarm {
       typeof input.content === "string" && input.content.length,
       "Message content required",
     );
-    const result = await this.transaction(
-      async (s) => {
-        this.active(s);
-        let recipients;
-        if (input.dm_recipient) {
-          const a = s.agents[id(input.dm_recipient)];
-          assert(
-            a && a.participation !== "deleted",
-            "Unknown/deleted recipient",
-          );
-          recipients = [a.agent_id];
-          a.last_dm_at = Date.now();
-          if (
-            a.participation === "retired" &&
-            !(await this.blocked(s, a.agent_id))
-          ) {
-            a.participation = "participating";
-            s.channels.general.members.push(a.agent_id);
-            if (a.execution === "exited") a.execution = "needs_launch";
-          }
-        } else {
-          const c = s.channels[channelName(input.channel)];
-          assert(c, "Unknown channel; subscribe to create it");
-          recipients = c.members.filter(
-            (a) =>
-              a !== this.actor && s.agents[a].participation === "participating",
-          );
+    const s = await this.state();
+    this.active(s);
+    assert(
+      (await this.pin()).chat_transport === "append-v1",
+      "Root must activate append-v1 messaging before sending",
+    );
+    // Preserve idempotency of sends accepted by earlier metadata-based releases.
+    const legacy =
+      operation && s.operations[digest(`${this.actor}:${operation}`)];
+    if (legacy) {
+      assert(
+        legacy.fingerprint === digest(input),
+        "Operation ID reused with different input",
+      );
+      return legacy.result;
+    }
+    const hash = digest(`${this.actor}:${operation ?? uuid()}`);
+    const op = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+    const mid = op;
+    const fingerprint = digest({ actor: this.actor, input });
+    let commit = s.sendCommits.get(mid);
+    if (!commit) {
+      let recipients;
+      if (input.dm_recipient) {
+        const a = s.agents[id(input.dm_recipient)];
+        assert(a && a.participation !== "deleted", "Unknown/deleted recipient");
+        recipients = [a.agent_id];
+      } else {
+        const c = s.channels[channelName(input.channel)];
+        assert(c, "Unknown channel; subscribe to create it");
+        recipients = c.members.filter(
+          (a) =>
+            a !== this.actor && s.agents[a].participation === "participating",
+        );
+      }
+      const messagePath = this.path("messages", `${mid}.json`);
+      const prepared = record("chat", {
+        message_id: mid,
+        operation_id: op,
+        sender_agent_id: this.actor,
+        sender_name_at_send: s.agents[this.actor].name,
+        created_at: Date.now(),
+        content: input.content,
+        ...(input.dm_recipient
+          ? { recipient_agent_id: input.dm_recipient }
+          : { channel_name: input.channel }),
+        ...(input.reply_to ? { reply_to: id(input.reply_to) } : {}),
+      });
+      try {
+        await atomic(messagePath, prepared, { exclusive: true });
+      } catch (e) {
+        if (e.code !== "EEXIST") throw e;
+      }
+      const actual = this.validateMessage(await json(messagePath));
+      assert(
+        actual.sender_agent_id === this.actor &&
+          actual.content === input.content &&
+          actual.recipient_agent_id === input.dm_recipient &&
+          actual.channel_name === input.channel &&
+          actual.reply_to === input.reply_to,
+        "Operation ID reused with different input",
+      );
+      // Each exclusive immutable order record IS the acceptance commit, not a
+      // held lock or a reservation requiring a second publication. Concurrent
+      // identical retries coalesce to the first accepted record for this ID.
+      const reservations = (await files(this.path("send-order")))
+        .map((f) => Number(f.slice(0, -5)))
+        .filter(Number.isSafeInteger);
+      let sequence =
+        Math.max(0, ...s.sends.map((x) => x.sequence), ...reservations) + 1;
+      for (;;) {
+        assert(Number.isSafeInteger(sequence), "Send sequence exhausted");
+        try {
+          const manifest = record("send", {
+            operation_id: op,
+            message_id: mid,
+            sequence,
+            recipients,
+          });
+          commit = record("send_commit", {
+            manifest,
+            fingerprint,
+            dm_recipient: input.dm_recipient ?? null,
+            created_at: actual.created_at,
+            retirements: Object.fromEntries(
+              recipients.map((a) => [a, s.agents[a].retired_at ?? null]),
+            ),
+          });
+          await this.pin();
+          await atomic(this.path("send-order", `${sequence}.json`), commit, {
+            exclusive: true,
+          });
+          break;
+        } catch (e) {
+          if (e.code !== "EEXIST") throw e;
+          sequence++;
         }
-        const mid = uuid(),
-          op = uuid();
-        const m = record("chat", {
-          message_id: mid,
-          operation_id: op,
-          sender_agent_id: this.actor,
-          sender_name_at_send: s.agents[this.actor].name,
-          created_at: Date.now(),
-          content: input.content,
-          ...(input.dm_recipient
-            ? { recipient_agent_id: input.dm_recipient }
-            : { channel_name: input.channel }),
-          ...(input.reply_to ? { reply_to: id(input.reply_to) } : {}),
-        });
-        await atomic(this.path("messages", `${mid}.json`), m, {
-          exclusive: true,
-        });
-        const manifest = record("send", {
-          operation_id: op,
-          message_id: mid,
-          sequence: s.sequence + 1,
-          recipients,
-        });
-        await atomic(this.path("operations", op, "send.json"), manifest, {
-          exclusive: true,
-        });
-        s.sends.push(manifest);
-        for (const aid of recipients) {
-          const a = s.agents[aid];
-          if (
-            a.execution === "exited" &&
-            a.participation === "participating" &&
-            !(await this.blocked(s, aid))
-          )
-            a.execution = "needs_launch";
-        }
-        return {
-          message_id: mid,
-          accepted: true,
-          recipient_count: recipients.length,
-        };
-      },
-      { operation, input },
+      }
+      commit = (await this.state()).sendCommits.get(mid);
+    }
+    assert(
+      commit.fingerprint === fingerprint,
+      "Operation ID reused with different input",
     );
     await this.repair();
-    return result;
+    return {
+      message_id: mid,
+      accepted: true,
+      recipient_count: commit.manifest.recipients.length,
+    };
   }
   validateMessage(m) {
     envelope(m, "chat", [
@@ -919,6 +1103,9 @@ export class Swarm {
               a.suppressed_deliveries.push(m.message_id);
           }
         }
+        a.retired_dm_ids = s.sends
+          .filter((x) => x.recipients.includes(agent))
+          .map((x) => x.message_id);
         a.participation = "retired";
         a.retired_at = Date.now();
         a.cleanup_after =
@@ -952,7 +1139,7 @@ export class Swarm {
         timeout_seconds >= 0,
       "Invalid stop mode/timeout",
     );
-    const s = await this.state();
+    const s = await this.state({ metadataOnly: true });
     this.root(s);
     const selected =
       targets ?? Object.keys(s.agents).filter((a) => a !== s.root);

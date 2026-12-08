@@ -25,6 +25,7 @@ test(
     for (const name of [
       "index.ts",
       "storage.ts",
+      "filesystem.ts",
       "config.ts",
       "core.ts",
       "sessions.ts",

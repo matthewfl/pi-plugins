@@ -1,5 +1,5 @@
 // @ts-nocheck — runtime modules are exercised by the Node test suite.
-import * as fs from "node:fs/promises";
+import { fs } from "./filesystem.ts";
 import { resolve, join, isAbsolute, relative } from "node:path";
 import { homedir } from "node:os";
 import { assert, optional, digest, record } from "./storage.ts";

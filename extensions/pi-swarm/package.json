@@ -1,6 +1,6 @@
 {
   "name": "@matthewfl/pi-swarm",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "type": "module",
   "description": "Persistent Pi subagents with filesystem messaging, channels, and local or cluster launching.",
   "license": "MIT",
@@ -29,14 +29,16 @@
     "node": ">=22.19"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "test:e2e": "node --test test/rpc-e2e.test.mjs",
-    "check": "node --check index.ts && node --check dashboard.ts && node --check storage.ts && node --check core.ts && node --check config.ts && node --check sessions.ts && node --check runtime.ts && node --check worker.mjs && node --check skills/swarm-management/examples/slurm-adapter.mjs && bash -n skills/swarm-management/examples/worker-job.sh",
+    "test": "npm run build && node --test --test-concurrency=1 test/*.test.mjs",
+    "test:e2e": "npm run build && node --test test/rpc-e2e.test.mjs",
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "check": "node --check index.ts && node --check dashboard.ts && node --check storage.ts && node --check filesystem.ts && node --check core.ts && node --check config.ts && node --check sessions.ts && node --check runtime.ts && node --check worker.mjs && node --check scripts/build.mjs && node --check skills/swarm-management/examples/slurm-adapter.mjs && bash -n skills/swarm-management/examples/worker-job.sh",
     "typecheck": "tsc -p tsconfig.json",
     "prepublishOnly": "npm run typecheck && npm run check"
   },
   "bin": {
-    "pi-swarm-node": "worker.mjs"
+    "pi-swarm-node": "dist/worker.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.8.0",
@@ -54,6 +56,7 @@
   "files": [
     "*.mjs",
     "*.ts",
+    "dist",
     "README.md",
     "LICENSE",
     "skills"

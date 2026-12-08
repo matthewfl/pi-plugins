@@ -1,27 +1,42 @@
 #!/usr/bin/env node
-import * as fs from "node:fs/promises";
+import {
+  fs,
+  realpathSync,
+  retryFilesystem,
+  transientFilesystemError,
+} from "./filesystem.ts";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { realpathSync } from "node:fs";
 import { Swarm } from "./core.ts";
-import {
-  parseWorkerArgs,
-  admit,
-  claimRuntime,
-  deadlineFor,
-} from "./runtime.ts";
+import { parseWorkerArgs, admit, deadlineFor } from "./runtime.ts";
 import { sdk } from "./sessions.ts";
-import { atomic, record, inside, VERSION } from "./storage.ts";
+import {
+  atomic,
+  record,
+  inside,
+  VERSION,
+  CODE_EXTENSION,
+  claim,
+} from "./storage.ts";
 export async function supervise(
   args,
   { childCommand, interval = 250, killDelay = 500 } = {},
 ) {
   const { dir, agent, launch } = parseWorkerArgs(args),
     swarm = new Swarm(dir, agent);
-  const release = await claimRuntime(swarm, launch);
+  // Claim before admission so an admission failure has a durable terminal
+  // outcome. A duplicate failing to claim must never poison the live attempt.
+  const release = await claim(
+    swarm.path("agents", agent, "runtime", "owner"),
+    { actor: agent, launch_id: launch, implementation_version: VERSION },
+    50,
+  );
   let child,
+    exited,
+    signalStop,
     timer,
     poll,
+    safeToRelease = true,
     ending = false,
     deadline = Infinity;
   const outcome = (state, extra = {}) =>
@@ -36,6 +51,17 @@ export async function supervise(
     );
   try {
     await admit(swarm, launch);
+    // Durable before child creation: absence plus confirmed supervisor exit is
+    // evidence that this launch never started a session writer.
+    await atomic(
+      swarm.path("launches", launch, "admission.json"),
+      record("admission", {
+        launch_id: launch,
+        pid: process.pid,
+        observed_at: Date.now(),
+      }),
+      { exclusive: true },
+    );
     child = spawn(
       childCommand?.[0] ?? process.execPath,
       childCommand?.slice(1) ?? [fileURLToPath(import.meta.url), ...args],
@@ -45,10 +71,12 @@ export async function supervise(
         env: { ...process.env, PI_SWARM_CHILD: launch },
       },
     );
-    const exited = new Promise((resolve, reject) => {
+    safeToRelease = false;
+    exited = new Promise((resolve, reject) => {
       child.once("error", reject);
       child.once("exit", (code, signal) => resolve({ code, signal }));
     });
+    void exited.catch(() => {});
     const kill = (signal) => {
       try {
         process.kill(-child.pid, signal);
@@ -62,12 +90,12 @@ export async function supervise(
       kill("SIGTERM");
       timer = setTimeout(() => kill("SIGKILL"), killDelay);
     };
-    const signalStop = () => stop();
+    signalStop = () => stop();
     process.on("SIGTERM", signalStop);
     process.on("SIGINT", signalStop);
     poll = setInterval(async () => {
       try {
-        const s = await swarm.state();
+        const s = await swarm.state({ metadataOnly: true });
         const a = s.agents[agent];
         if (a.launch_id !== launch || a.participation !== "participating") {
           stop();
@@ -96,21 +124,36 @@ export async function supervise(
     process.off("SIGINT", signalStop);
     // Kill residual contained descendants even if the Pi leader exited first.
     kill("SIGKILL");
+    safeToRelease = true;
     await outcome("exited", result);
-    await swarm.transaction((s) => {
-      const a = s.agents[agent];
-      if (a.launch_id === launch)
-        a.execution = result.code === 0 || result.signal ? "exited" : "failed";
-      return null;
-    });
+    // Readers derive execution from the terminal outcome. Exit and claim release
+    // must not wait for a lifecycle transaction/possibly abandoned metadata lock.
     return result;
   } catch (e) {
-    await outcome("failed", { error: String(e) });
+    // Failure to persist running/stop observations is not proof that the child
+    // exited. Fence its contained process group before publishing termination.
+    if (child?.pid && !safeToRelease) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch (killError) {
+        if (killError.code !== "ESRCH") throw killError;
+      }
+      await exited.catch(() => {});
+    }
+    safeToRelease = true;
+    await outcome("failed", {
+      error: String(e),
+      ...(child?.pid ? { pid: child.pid } : {}),
+    });
     throw e;
   } finally {
     clearInterval(poll);
     clearTimeout(timer);
-    await release();
+    if (signalStop) {
+      process.off("SIGTERM", signalStop);
+      process.off("SIGINT", signalStop);
+    }
+    if (safeToRelease) await release();
   }
 }
 // A side-by-side worker release selects its own swarm extension while retaining
@@ -154,7 +197,12 @@ export async function runNode(args) {
   // access Pi's exported theme during session_start. Match CLI initialization.
   const settingsManager = pi.SettingsManager.create(r.cwd, pi.getAgentDir());
   pi.initTheme(settingsManager.getTheme(), false);
-  const extensionPath = fileURLToPath(new URL("./index.ts", import.meta.url));
+  const extensionPath = fileURLToPath(
+    new URL(
+      CODE_EXTENSION === ".js" ? "../index.ts" : "./index.ts",
+      import.meta.url,
+    ),
+  );
   const resolvedExtensionPath = await fs.realpath(extensionPath);
   const resourceLoader = new pi.DefaultResourceLoader({
     cwd: r.cwd,
@@ -174,7 +222,19 @@ export async function runNode(args) {
     throw new Error(
       `Worker extension loading failed: ${JSON.stringify(resourceLoader.getExtensions().errors)}`,
     );
-  const manager = pi.SessionManager.open(inside(dir, r.session_ref));
+  const sessionPath = inside(dir, r.session_ref);
+  const manager = await retryFilesystem(
+    "open Pi session",
+    sessionPath,
+    () => pi.SessionManager.open(sessionPath, undefined, r.cwd),
+    {
+      shouldRetry: (e) =>
+        transientFilesystemError(e) &&
+        ["fstat", "stat", "lstat", "open", "read", "readFile"].includes(
+          e.syscall,
+        ),
+    },
+  );
   if (manager.getSessionId() !== agent)
     throw new Error("Published Pi session identity mismatch");
   const { session } = await pi.createAgentSession({
@@ -280,8 +340,9 @@ function isMain() {
       !!process.argv[1] &&
       realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
     );
-  } catch {
-    return false;
+  } catch (e) {
+    if (e.code === "ENOENT") return false;
+    throw e;
   }
 }
 if (isMain()) {

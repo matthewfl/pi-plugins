@@ -48,6 +48,7 @@ test("compatible different source builds exchange messages and preserve namespac
   await fs.mkdir(bundle);
   for (const name of [
     "storage.ts",
+    "filesystem.ts",
     "config.ts",
     "core.ts",
     "sessions.ts",

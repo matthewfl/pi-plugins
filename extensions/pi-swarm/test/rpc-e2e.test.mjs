@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { Swarm } from "../core.ts";
 import {
   RpcProcess,
   piExecutable,
@@ -181,9 +182,12 @@ test(
           throw e;
         });
       if (!head) return undefined;
-      return read(
+      const registry = await read(
         join(namespace, "metadata", "revisions", `${head.trim()}.json`),
       );
+      // Registry snapshots intentionally do not serialize common chat/status or
+      // runtime observations. Exercise the same merged reader used by tools/UI.
+      return new Swarm(namespace, registry.root).state();
     };
     const observe = async () => {
       const s = await state();

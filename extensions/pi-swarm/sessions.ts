@@ -1,7 +1,8 @@
 // @ts-nocheck — runtime modules are exercised by the Node test suite.
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { realpathSync, readFileSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { realpathSync, readFileSync } from "./filesystem.ts";
 import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { assert } from "./storage.ts";

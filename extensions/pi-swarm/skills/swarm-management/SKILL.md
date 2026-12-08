@@ -52,7 +52,7 @@ Query states: `queued`, `running`, `completed`, `failed`, `preempted`, `canceled
 
 Implementation checklist:
 
-- Parse argv structurally. Consume `--request` and its path; forward only argv after `--` unchanged to `pi-swarm-node` or `node /absolute/package/worker.mjs`. The four worker flags are `--swarm-node`, `--swarm-dir`, `--swarm-agent-id`, `--swarm-launch-id`. Preserve paths containing spaces with argv APIs or quoted `"$@"`.
+- Parse argv structurally. Consume `--request` and its path; forward only argv after `--` unchanged to `pi-swarm-node` or `node /absolute/package/dist/worker.mjs`. The four worker flags are `--swarm-node`, `--swarm-dir`, `--swarm-agent-id`, `--swarm-launch-id`. Preserve paths containing spaces with argv APIs or quoted `"$@"`.
 - Read `launch_id` from the request and use it as scheduler identity/idempotency key. Discover by that key even when a crash prevented saving the handle. Persist a submission intent before scheduling; ambiguous acceptance requires query/reconciliation rather than another submission.
 - Return one JSON object on stdout; route scheduler output/logging to stderr or captured files. Use nonzero exit for failure. The plugin bounds adapter execution to ten seconds and treats timed-out/malformed submission as unknown.
 - Supply deployment environment, account/partition options, credentials, modules/container and an existing working directory. Worker argv already carries the execution-host namespace path. Keep secrets in the environment/site credential store.
@@ -75,6 +75,8 @@ Root can disconnect while submitted workers continue communicating. Root-owned f
 
 ## Compatible rolling upgrades
 
+When upgrading a namespace from before append-only messaging, first stop/reconcile workers and then reload the root with this release. Root activation sets `chat_transport: "append-v1"` while preserving retained state; it refuses activation with outstanding worker owners. Upgrade worker executables before restarting them. Older binaries reject this capability marker, avoiding silent missing messages. Releases implementing this transport can subsequently coexist.
+
 Protocol **1** is the shared-format/behavior compatibility contract. Source hashes identify actual builds, while the namespace's initial build remains provenance. Install compatible releases side by side in immutable paths and reload/resume the root on the new release; existing compatible workers continue. Update future launcher paths/config, then stop/restart workers individually or in batches. IDs, transcripts, channels, receipts and pending messages remain intact. Verify actual handshakes in `/swarm version`.
 
-Legacy exact-pin workers can continue in their original namespace while an updated root/new workers join; their existing launch requests and creation provenance stay unchanged. A legacy binary may reject a namespace created by a different build, so use updated binaries for new launches during rollout. Protocol changes require a release-specific data migration at a quiescent checkpoint. Take a complete namespace backup before such maintenance and preserve accepted work when planning rollback.
+Mixed builds must implement the active namespace transport. Creation provenance and existing launch requests remain unchanged, but pre-append binaries must be replaced during transport activation. Protocol changes require a release-specific data migration at a quiescent checkpoint. Take a complete namespace backup before such maintenance and preserve accepted work when planning rollback.

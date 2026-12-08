@@ -1,17 +1,31 @@
 // @ts-nocheck — runtime modules are exercised by the Node test suite.
-import * as fs from "node:fs/promises";
-import { watch, readFileSync } from "node:fs";
+import {
+  fs,
+  readFileSync,
+  retryFilesystem,
+  filesystemError,
+  transientFilesystemError,
+} from "./filesystem.ts";
+import { watch, readlinkSync } from "node:fs";
 import { join, dirname, resolve, relative, isAbsolute } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { hostname } from "node:os";
 // Exact source-build fingerprint for launch/runtime provenance. Protocol version
 // governs wire compatibility. Deploy immutable side-by-side package directories.
+export const CODE_EXTENSION = new URL(import.meta.url).pathname.endsWith(".js")
+  ? ".js"
+  : ".ts";
+const sourceBase = new URL(
+  CODE_EXTENSION === ".js" ? "../" : "./",
+  import.meta.url,
+);
 export const VERSION =
-  "0.0.1+" +
+  "0.0.2+" +
   createHash("sha256")
     .update(
       [
         "storage.ts",
+        "filesystem.ts",
         "config.ts",
         "core.ts",
         "sessions.ts",
@@ -20,7 +34,7 @@ export const VERSION =
         "index.ts",
         "dashboard.ts",
       ]
-        .map((name) => readFileSync(new URL(name, import.meta.url), "utf8"))
+        .map((name) => readFileSync(new URL(name, sourceBase), "utf8"))
         .join("\n"),
     )
     .digest("hex")
@@ -32,6 +46,17 @@ export const digest = (x) =>
   createHash("sha256")
     .update(typeof x === "string" ? x : JSON.stringify(x))
     .digest("hex");
+// Hostnames can be shared by containers whose numeric PIDs mean different
+// processes. An unavailable boot/PID-namespace identity disables local takeover.
+export const processScope = (() => {
+  try {
+    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const namespace = readlinkSync("/proc/self/ns/pid");
+    return boot && namespace ? digest(`${boot}:${namespace}`) : null;
+  } catch {
+    return null;
+  }
+})();
 export function assert(ok, message) {
   if (!ok) throw new Error(message);
 }
@@ -93,7 +118,12 @@ export function outcomeRecord(x, launch) {
   return x;
 }
 export async function json(path) {
-  return JSON.parse(await fs.readFile(path, "utf8"));
+  const text = await fs.readFile(path, "utf8");
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw filesystemError("parse JSON", path, e);
+  }
 }
 export async function optional(path) {
   try {
@@ -111,38 +141,154 @@ export async function files(path) {
     throw e;
   }
 }
-// Temp and destination share a directory. fsync failures are not silently called durable.
+// Only private staging and idempotent directory flushing are replayed. An
+// ambiguous rename/link is reconciled by exact destination bytes, never blindly
+// repeated. A visible publication whose fsync fails is still reported uncertain.
 export async function atomic(
   path,
   value,
-  { exclusive = false, raw = false } = {},
+  { exclusive = false, raw = false, io = fs } = {},
 ) {
-  await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const temp = join(dirname(path), `.${uuid()}.tmp`);
-  const handle = await fs.open(temp, "wx", 0o600);
-  try {
-    await handle.writeFile(raw ? value : JSON.stringify(value) + "\n");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
-    if (exclusive) {
-      await fs.link(temp, path);
-      await fs.unlink(temp);
-    } else await fs.rename(temp, path);
-    const dir = await fs.open(dirname(path), "r");
+  const contents = raw ? value : JSON.stringify(value) + "\n";
+  const discard = async (temp) => {
     try {
-      await dir.sync();
-    } finally {
-      await dir.close();
+      await retryFilesystem("remove private temporary file", temp, () =>
+        io.rm(temp, { force: true }),
+      );
+    } catch (e) {
+      process.emitWarning(e.message);
     }
+  };
+  const temp = await retryFilesystem(
+    "prepare atomic publication",
+    path,
+    async () => {
+      await io.mkdir(dirname(path), { recursive: true, mode: 0o700 });
+      const candidate = join(dirname(path), `.${uuid()}.tmp`);
+      let handle;
+      try {
+        handle = await io.open(candidate, "wx", 0o600);
+        await handle.writeFile(contents);
+        await handle.sync();
+        await handle.close();
+        handle = undefined;
+        return candidate;
+      } catch (e) {
+        if (handle) await handle.close().catch(() => {});
+        if (handle || e.code !== "EEXIST") await discard(candidate);
+        throw e;
+      }
+    },
+  );
+  let published = false;
+  try {
+    try {
+      if (exclusive) await io.link(temp, path);
+      else await io.rename(temp, path);
+    } catch (e) {
+      if (!transientFilesystemError(e)) throw e;
+      try {
+        const observed = await io.readFile(path);
+        if (!Buffer.from(observed).equals(Buffer.from(contents)))
+          throw Error("destination bytes differ");
+      } catch (observed) {
+        e.publicationUncertain = true;
+        e.message += `; publication outcome could not be reconciled: ${observed.message}`;
+        throw e;
+      }
+    }
+    published = true;
+    await retryFilesystem(
+      "sync publication directory",
+      dirname(path),
+      async () => {
+        const directory = await io.open(dirname(path), "r");
+        try {
+          await directory.sync();
+        } finally {
+          await directory.close();
+        }
+      },
+    );
+  } catch (e) {
+    const error = filesystemError(
+      published ? "durability after publication" : "publish",
+      path,
+      e,
+    );
+    if (published) error.publicationUncertain = true;
+    throw error;
   } finally {
-    await fs.rm(temp, { force: true });
+    await discard(temp);
   }
 }
-export async function claim(path, owner, timeout = 2000) {
+// Only same-host OS evidence can fence a dead owner. Timestamps, remote PIDs,
+// missing owner records and permission errors never authorize reclamation.
+export async function recoverDeadClaim(path, expected = {}) {
+  const owner = await optional(join(path, "owner.json"));
+  if (
+    !owner ||
+    owner.host !== host ||
+    !processScope ||
+    owner.process_scope !== processScope ||
+    !Number.isSafeInteger(owner.pid) ||
+    owner.pid <= 0 ||
+    !owner.token
+  )
+    return false;
+  try {
+    id(owner.token);
+  } catch {
+    return false;
+  }
+  for (const [key, value] of Object.entries(expected))
+    if (owner[key] !== value) return false;
+  try {
+    process.kill(owner.pid, 0);
+    return false;
+  } catch (e) {
+    if (e.code !== "ESRCH") return false;
+  }
+  try {
+    // Keep the election outside the lock directory. A delayed loser must not
+    // recreate a removed lock via atomic()'s recursive parent creation. Retain
+    // the token-specific marker so late contenders still see the same winner.
+    await atomic(
+      `${path}.reclaim-${owner.token}.json`,
+      record("reclaim", { owner_token: owner.token, host, pid: process.pid }),
+      { exclusive: true },
+    );
+  } catch (e) {
+    if (e.code === "EEXIST") return false;
+    throw e;
+  }
+  const current = await optional(join(path, "owner.json"));
+  if (current?.token !== owner.token) return false;
+  // One exclusive reclaimer; other participants cannot remove a replacement.
+  // No participant can acquire this directory while the dead claim exists.
+  await retryFilesystem(
+    "reclaim confirmed dead local owner",
+    path,
+    async () => {
+      const check = await optional(join(path, "owner.json"));
+      if (!check) return;
+      assert(
+        check.token === owner.token,
+        "Replacement owner retained during reclamation",
+      );
+      await fs.rm(path, { recursive: true });
+    },
+  );
+  return true;
+}
+export async function claim(
+  path,
+  owner,
+  timeout = 2000,
+  { recoverDeadLocal = false } = {},
+) {
   const until = Date.now() + timeout;
+  const token = uuid();
   await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
   for (;;) {
     try {
@@ -150,6 +296,7 @@ export async function claim(path, owner, timeout = 2000) {
       break;
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
+      if (recoverDeadLocal && (await recoverDeadClaim(path))) continue;
       assert(
         Date.now() < until,
         `Ownership/lock busy: ${path}; never auto-stolen`,
@@ -160,18 +307,58 @@ export async function claim(path, owner, timeout = 2000) {
   try {
     await atomic(
       join(path, "owner.json"),
-      record("owner", { host, pid: process.pid, token: uuid(), ...owner }),
+      record("owner", {
+        ...owner,
+        host,
+        process_scope: processScope,
+        pid: process.pid,
+        token,
+      }),
     );
   } catch (e) {
-    await fs.rm(path, { recursive: true, force: true });
-    throw e;
-  }
-  let released = false;
-  return async () => {
-    if (!released) {
-      released = true;
-      await fs.rm(path, { recursive: true });
+    try {
+      const current = await optional(join(path, "owner.json"));
+      if (!current || current.token === token)
+        await fs.rm(path, { recursive: true, force: true });
+    } catch (cleanup) {
+      e.message += `; lock cleanup uncertain: ${cleanup.message}`;
     }
+    throw filesystemError("initialize lock owner", path, e);
+  }
+  let released = false,
+    attemptedRemoval = false;
+  return async () => {
+    if (released) return;
+    await retryFilesystem("release owned lock", path, async () => {
+      const current = await optional(join(path, "owner.json"));
+      if (!current) {
+        try {
+          await fs.access(path);
+        } catch (e) {
+          if (e.code === "ENOENT") return;
+          throw e;
+        }
+        throw Error(
+          `Ownership release uncertain: ${path}; owner record missing, directory retained`,
+        );
+      }
+      if (current.token !== token) {
+        // A lost acknowledgement may follow successful removal and a new owner.
+        // Our release is complete; never remove that replacement's directory.
+        assert(
+          attemptedRemoval,
+          `Ownership changed before release: ${path}; retained`,
+        );
+        return;
+      }
+      attemptedRemoval = true;
+      try {
+        await fs.rm(path, { recursive: true });
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+    });
+    released = true;
   };
 }
 // Serialize hints and polls; polling alone must be sufficient. Watch recreation is best effort.

@@ -18,6 +18,7 @@ test(
     await fs.mkdir(bundle);
     for (const name of [
       "storage.ts",
+      "filesystem.ts",
       "config.ts",
       "core.ts",
       "sessions.ts",
