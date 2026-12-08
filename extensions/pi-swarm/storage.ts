@@ -7,7 +7,7 @@ import { hostname } from "node:os";
 // Exact source-build fingerprint for launch/runtime provenance. Protocol version
 // governs wire compatibility. Deploy immutable side-by-side package directories.
 export const VERSION =
-  "0.1.0+" +
+  "0.0.1+" +
   createHash("sha256")
     .update(
       [

@@ -2,7 +2,7 @@
 import * as fs from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
 import { Swarm } from "./core.ts";
 import {
   parseWorkerArgs,
@@ -273,10 +273,18 @@ export async function runNode(args) {
     session.dispose();
   }
 }
-if (
-  process.argv[1] &&
-  pathToFileURL(process.argv[1]).href === import.meta.url
-) {
+function isMain() {
+  // npm installs bin commands as symlinks; argv[1] keeps that symlink path.
+  try {
+    return (
+      !!process.argv[1] &&
+      realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
+    );
+  } catch {
+    return false;
+  }
+}
+if (isMain()) {
   const args = process.argv.slice(2);
   (process.env.PI_SWARM_CHILD ? runNode(args) : supervise(args)).catch((e) => {
     console.error(e);
