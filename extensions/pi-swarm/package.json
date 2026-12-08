@@ -1,0 +1,66 @@
+{
+  "name": "@matthewfl/pi-swarm",
+  "version": "0.0.1",
+  "type": "module",
+  "description": "Persistent Pi subagents with filesystem messaging, channels, and local or cluster launching.",
+  "license": "MIT",
+  "author": "matthewfl",
+  "homepage": "https://github.com/matthewfl/pi-plugins/tree/master/extensions/pi-swarm",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matthewfl/pi-plugins.git",
+    "directory": "extensions/pi-swarm"
+  },
+  "bugs": {
+    "url": "https://github.com/matthewfl/pi-plugins/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "swarm",
+    "subagents",
+    "multi-agent",
+    "messaging"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:e2e": "node --test test/rpc-e2e.test.mjs",
+    "check": "node --check index.ts && node --check dashboard.ts && node --check storage.ts && node --check core.ts && node --check config.ts && node --check sessions.ts && node --check runtime.ts && node --check worker.mjs && node --check skills/swarm-management/examples/slurm-adapter.mjs && bash -n skills/swarm-management/examples/worker-job.sh",
+    "typecheck": "tsc -p tsconfig.json",
+    "prepublishOnly": "npm run typecheck && npm run check"
+  },
+  "bin": {
+    "pi-swarm-node": "worker.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.8.0",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "files": [
+    "*.mjs",
+    "*.ts",
+    "README.md",
+    "LICENSE",
+    "skills"
+  ],
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "prettier": "^3.10.2",
+    "typescript": "^7.0.2"
+  }
+}
