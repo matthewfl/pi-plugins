@@ -20,12 +20,14 @@ const sourceBase = new URL(
   import.meta.url,
 );
 export const VERSION =
-  "0.0.2+" +
+  "0.0.3+" +
   createHash("sha256")
     .update(
       [
         "storage.ts",
         "filesystem.ts",
+        "pi-runtime.ts",
+        "messaging.ts",
         "config.ts",
         "core.ts",
         "sessions.ts",

@@ -49,6 +49,8 @@ test("compatible different source builds exchange messages and preserve namespac
   for (const name of [
     "storage.ts",
     "filesystem.ts",
+    "pi-runtime.ts",
+    "messaging.ts",
     "config.ts",
     "core.ts",
     "sessions.ts",

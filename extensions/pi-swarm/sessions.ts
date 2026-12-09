@@ -1,43 +1,8 @@
 // @ts-nocheck — runtime modules are exercised by the Node test suite.
 import { randomUUID } from "node:crypto";
-import { pathToFileURL } from "node:url";
-import { existsSync } from "node:fs";
-import { realpathSync, readFileSync } from "./filesystem.ts";
-import { dirname, join } from "node:path";
-import { execFileSync } from "node:child_process";
 import { assert } from "./storage.ts";
-export async function sdk() {
-  let entry, resolved;
-  try {
-    resolved = import.meta.resolve("@earendil-works/pi-coding-agent");
-  } catch (e) {
-    if (e.code !== "ERR_MODULE_NOT_FOUND") throw e;
-  }
-  if (resolved) return import(resolved);
-  {
-    // Standalone checkout: resolve the installation owning the selected Pi executable.
-    const executable =
-      process.env.PI_SWARM_PI ??
-      execFileSync("which", ["pi"], { encoding: "utf8" }).trim();
-    let dir = dirname(realpathSync(executable));
-    while (dir !== dirname(dir)) {
-      const p = join(dir, "package.json");
-      if (existsSync(p)) {
-        const pkg = JSON.parse(readFileSync(p, "utf8"));
-        if (pkg.name === "@earendil-works/pi-coding-agent") {
-          entry = join(dir, pkg.main);
-          break;
-        }
-      }
-      dir = dirname(dir);
-    }
-    assert(
-      entry,
-      "Cannot locate installed Pi SDK; install peer dependency or set PI_SWARM_PI",
-    );
-  }
-  return import(pathToFileURL(entry).href);
-}
+import { loadPiSdk } from "./pi-runtime.ts";
+export const sdk = loadPiSdk;
 export function snapshot(manager, agentId, mode = "inherit", extra = {}) {
   assert(["inherit", "clean"].includes(mode), "Invalid context mode");
   const parent = manager.getHeader();

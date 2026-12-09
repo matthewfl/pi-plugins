@@ -23,6 +23,8 @@ import {
   outcomeRecord,
 } from "./storage.ts";
 import { mappedNamespace, checkArtifacts } from "./config.ts";
+import { localRuntime } from "./pi-runtime.ts";
+import { postNotice } from "./messaging.ts";
 export function deadlineFor(
   controls,
   wallNow,
@@ -233,52 +235,83 @@ export async function serviceLaunches(swarm) {
     }
     if (a.launch_host !== host) continue; // never reinterpret host-bound owner placement
     const aid = a.agent_id;
-    const attempt = await swarm.transaction(async (s) => {
-      const a = s.agents[aid];
-      if (
-        a.execution !== "needs_launch" ||
-        (await swarm.blocked(s, a.agent_id))
-      )
-        return null;
-      const cfg = await swarm.config(s),
-        loc = cfg.launchLocations[a.launch_location];
-      assert(loc, "Missing location");
-      if (loc.type === "local") {
-        assert(a.launch_host === host, "self belongs to another host");
-        await fs.access(workerPath, fs.constants.R_OK);
-      }
-      a.generation++;
-      a.launch_id = uuid();
-      a.execution = "submitting";
-      const r = record("launch", {
-        launch_id: a.launch_id,
-        agent_id: a.agent_id,
-        owner: swarm.actor,
-        location: a.launch_location,
-        config_revision: s.config_revision,
-        epoch: s.epoch,
-        generation: a.generation,
-        protocol_version: 1,
-        implementation_version: VERSION,
-        session_ref: a.session_ref,
-        cwd: a.cwd,
-        model: a.model ?? null,
-        thinking: a.thinking ?? "medium",
-        supervision_protocol: 1,
-        process_scope: processScope,
-        worker_args: workerArgs(
-          mappedNamespace(cfg, swarm.dir, loc),
-          a.agent_id,
-          a.launch_id,
-        ),
+    let attempt;
+    try {
+      attempt = await swarm.transaction(async (s) => {
+        const a = s.agents[aid];
+        if (
+          a.execution !== "needs_launch" ||
+          (await swarm.blocked(s, a.agent_id))
+        )
+          return null;
+        const cfg = await swarm.config(s),
+          loc = cfg.launchLocations[a.launch_location];
+        assert(loc, "Missing location");
+        let local;
+        if (loc.type === "local") {
+          assert(a.launch_host === host, "self belongs to another host");
+          await fs.access(workerPath, fs.constants.R_OK);
+          local = await localRuntime({
+            packageDir: swarm.piPackageDir,
+            agentDir: swarm.configAgentDir,
+          });
+        }
+        a.generation++;
+        a.launch_id = uuid();
+        a.execution = "submitting";
+        const r = record("launch", {
+          launch_id: a.launch_id,
+          agent_id: a.agent_id,
+          owner: swarm.actor,
+          location: a.launch_location,
+          config_revision: s.config_revision,
+          epoch: s.epoch,
+          generation: a.generation,
+          protocol_version: 1,
+          implementation_version: VERSION,
+          session_ref: a.session_ref,
+          cwd: a.cwd,
+          model: a.model ?? null,
+          thinking: a.thinking ?? "medium",
+          supervision_protocol: 1,
+          process_scope: processScope,
+          worker_args: workerArgs(
+            mappedNamespace(cfg, swarm.dir, loc),
+            a.agent_id,
+            a.launch_id,
+          ),
+        });
+        await atomic(swarm.path("launches", a.launch_id, "request.json"), r, {
+          exclusive: true,
+        });
+        return { r, loc, local };
       });
-      await atomic(swarm.path("launches", a.launch_id, "request.json"), r, {
-        exclusive: true,
-      });
-      return { r, loc };
-    });
+    } catch (e) {
+      await atomic(
+        swarm.path("agents", aid, "runtime", "launch-error.json"),
+        record("launch_error", {
+          agent_id: aid,
+          error: e.message,
+          observed_at: Date.now(),
+        }),
+      );
+      for (const observer of new Set(
+        [
+          a.forked_from_agent_id,
+          a.parent_agent_id,
+          a.launch_owner_agent_id,
+        ].filter(Boolean),
+      ))
+        await postNotice(swarm, {
+          key: `launch-preflight:${aid}:${e.message}:${observer}`,
+          agent_id: observer,
+          content: `Subagent ${a.name} (${aid}) could not start: ${e.message}. Launch is not confirmed. Correct the runtime/adapter setup and retry.`,
+          details: { agent_id: aid, phase: "launch preflight" },
+        });
+      continue;
+    }
     if (!attempt) continue;
-    const { r, loc } = attempt;
+    const { r, loc, local } = attempt;
     // Durable submitting state means an interrupted submit is never blindly retried.
     let spawned = false;
     try {
@@ -290,10 +323,17 @@ export async function serviceLaunches(swarm) {
           "a",
           0o600,
         );
-        const p = spawn(process.execPath, [workerPath, ...r.worker_args], {
+        const p = spawn(local.node, [workerPath, ...r.worker_args], {
           detached: true,
           stdio: ["ignore", log.fd, log.fd],
           cwd: r.cwd,
+          env: {
+            ...process.env,
+            PI_SWARM_SDK_DIR: local.package_dir,
+            ...(swarm.configAgentDir
+              ? { PI_CODING_AGENT_DIR: swarm.configAgentDir }
+              : {}),
+          },
         });
         await new Promise((resolve, reject) => {
           p.once("spawn", resolve);
@@ -302,6 +342,9 @@ export async function serviceLaunches(swarm) {
         spawned = true;
         p.unref();
         await log.close();
+        await fs.rm(swarm.path("agents", aid, "runtime", "launch-error.json"), {
+          force: true,
+        });
         outcome = record("outcome", {
           launch_id: r.launch_id,
           state: "queued",

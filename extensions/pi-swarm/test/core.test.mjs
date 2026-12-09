@@ -87,9 +87,13 @@ test("channels/status/discovery validation and attribution", async (t) => {
     root.send({ content: "x", dm_recipient: b.actor, channel: "general" }),
     /Exactly/,
   );
-  await assert.rejects(
-    root.send({ content: "x", channel: "typo" }),
-    /Unknown channel/,
+  const early = await root.send({ content: "x", channel: "new-room" });
+  assert.equal(early.accepted, true);
+  assert.equal(early.recipient_count, 0);
+  assert(early.warnings.length > 0);
+  assert.equal(
+    (await root.readChannel({ name: "new-room" })).messages[0].content,
+    "x",
   );
   await b.subscribe({ name: "review", subscribe: true });
   await b.channelStatus({
@@ -186,7 +190,7 @@ test("malformed chat preserved without receipt; valid kill remains independently
   const { root } = await fixture(t),
     b = await child(root);
   const m = await root.send({ dm_recipient: b.actor, content: "hi" });
-  const path = root.path("messages", `${m.message_id}.json`);
+  const path = root.path("agents", b.actor, "mailbox", `${m.message_id}.json`);
   const payload = await json(path);
   payload.kind = "alien";
   await atomic(path, payload);

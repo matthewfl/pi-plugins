@@ -17,15 +17,20 @@ import {
   digest,
   inside,
   outcomeRecord,
+  CODE_EXTENSION,
 } from "./storage.ts";
+import { localRuntime } from "./pi-runtime.ts";
 import { resolveConfig } from "./config.ts";
-export const channelName = (x) => {
-  assert(
-    typeof x === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(x),
-    "Channel names: lowercase letters, digits, _ or -",
-  );
-  return x;
-};
+import {
+  channelName,
+  ensureChannel,
+  mergeMailboxState,
+  migrateMailboxes,
+  sendChat,
+  chatFor,
+  channelPage,
+} from "./messaging.ts";
+export { channelName };
 export class Swarm {
   constructor(dir, actor) {
     this.dir = resolve(dir);
@@ -53,7 +58,8 @@ export class Swarm {
       `Swarm maintenance gate: ${n.upgrade_state}`,
     );
     assert(
-      n.chat_transport === undefined || n.chat_transport === "append-v1",
+      n.chat_transport === undefined ||
+        ["append-v1", "mailbox-v2"].includes(n.chat_transport),
       "Unsupported chat transport",
     );
     return n;
@@ -62,7 +68,7 @@ export class Swarm {
     const n = await this.pin();
     const s = await this.state({ metadataOnly: true });
     this.root(s);
-    if (n.chat_transport === "append-v1") return;
+    if (n.chat_transport === "mailbox-v2") return;
     for (const a of Object.values(s.agents)) {
       if (a.agent_id === s.root) continue;
       try {
@@ -72,12 +78,13 @@ export class Swarm {
         throw e;
       }
       throw new Error(
-        "Stop and reconcile existing workers before activating append-v1 messaging; retained sessions need no namespace reset",
+        "Stop and reconcile existing workers before activating mailbox-v2 messaging; retained sessions need no namespace reset",
       );
     }
+    await migrateMailboxes(this, await this.state());
     await atomic(this.path("namespace.json"), {
       ...n,
-      chat_transport: "append-v1",
+      chat_transport: "mailbox-v2",
     });
   }
   async state({ metadataOnly = false } = {}) {
@@ -212,10 +219,7 @@ export class Swarm {
       if (existing < 0) s.sends.push(m);
       else s.sends[existing] = m;
     }
-    s.sends.sort(
-      (a, b) =>
-        a.sequence - b.sequence || a.message_id.localeCompare(b.message_id),
-    );
+    await mergeMailboxState(this, s, commits);
     Object.defineProperty(s, "sendCommits", { value: commits });
     for (const a of Object.values(s.agents)) {
       const status = await optional(
@@ -432,11 +436,13 @@ export class Swarm {
           root_session_id: sessionId,
           run_epoch: epoch,
           upgrade_state: "ready",
-          chat_transport: "append-v1",
+          chat_transport: "mailbox-v2",
         }),
         { exclusive: true },
       );
-      return new Swarm(dir, actor);
+      const swarm = new Swarm(dir, actor);
+      await ensureChannel(swarm, "general", "All participants");
+      return swarm;
     } finally {
       await release();
     }
@@ -569,6 +575,30 @@ export class Swarm {
           Object.hasOwn(cfg.launchLocations, location),
           "Unknown launch location",
         );
+        if (
+          this.actor === s.root &&
+          this.piPackageDir &&
+          cfg.launchLocations[location].type === "local"
+        ) {
+          try {
+            await fs.access(
+              new URL(
+                CODE_EXTENSION === ".js" ? "./worker.mjs" : "./dist/worker.mjs",
+                import.meta.url,
+              ),
+              fs.constants.R_OK,
+            );
+            await localRuntime({
+              packageDir: this.piPackageDir,
+              agentDir: this.configAgentDir,
+            });
+          } catch (e) {
+            throw new Error(
+              `Subagent launch preflight failed before creating an agent: ${e.message}`,
+              { cause: e },
+            );
+          }
+        }
         const agent = uuid();
         s.agents[agent] = {
           agent_id: agent,
@@ -725,6 +755,10 @@ export class Swarm {
             !a.suppressed_deliveries?.includes(x.message_id),
         ).length,
         diagnostic: diagnostic ?? null,
+        launch_diagnostic:
+          (await optional(
+            this.path("agents", a.agent_id, "runtime", "launch-error.json"),
+          )) ?? null,
       });
     }
     return {
@@ -738,7 +772,7 @@ export class Swarm {
     channelName(name);
     assert(typeof subscribe === "boolean", "subscribe must be boolean");
     assert(name !== "general" || subscribe, "general is mandatory");
-    return this.transaction((s) => {
+    const result = await this.transaction((s) => {
       this.active(s);
       const created = !Object.hasOwn(s.channels, name);
       if (created) {
@@ -760,6 +794,27 @@ export class Swarm {
         effective_revision: s.sequence + 1,
       };
     });
+    if (!subscribe) return result;
+    try {
+      await ensureChannel(this, name, description);
+      const history = await channelPage(this, {
+        name,
+        limit: Number.MAX_SAFE_INTEGER,
+      });
+      return {
+        ...result,
+        history_available: history.messages.length,
+        recent_messages: history.messages.slice(-10),
+        note: "Earlier posts are retained history, not replayed assignments. Use read_channel with next_cursor to browse.",
+      };
+    } catch (e) {
+      return {
+        ...result,
+        warnings: [
+          `Subscribed, but history preview is temporarily unavailable: ${e.message}`,
+        ],
+      };
+    }
   }
   async channelStatus({ name, status, description }) {
     channelName(name);
@@ -775,124 +830,7 @@ export class Swarm {
     });
   }
   async send(input, operation) {
-    assert(
-      !!input.dm_recipient !== !!input.channel,
-      "Exactly one DM/channel destination required",
-    );
-    assert(
-      typeof input.content === "string" && input.content.length,
-      "Message content required",
-    );
-    const s = await this.state();
-    this.active(s);
-    assert(
-      (await this.pin()).chat_transport === "append-v1",
-      "Root must activate append-v1 messaging before sending",
-    );
-    // Preserve idempotency of sends accepted by earlier metadata-based releases.
-    const legacy =
-      operation && s.operations[digest(`${this.actor}:${operation}`)];
-    if (legacy) {
-      assert(
-        legacy.fingerprint === digest(input),
-        "Operation ID reused with different input",
-      );
-      return legacy.result;
-    }
-    const hash = digest(`${this.actor}:${operation ?? uuid()}`);
-    const op = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
-    const mid = op;
-    const fingerprint = digest({ actor: this.actor, input });
-    let commit = s.sendCommits.get(mid);
-    if (!commit) {
-      let recipients;
-      if (input.dm_recipient) {
-        const a = s.agents[id(input.dm_recipient)];
-        assert(a && a.participation !== "deleted", "Unknown/deleted recipient");
-        recipients = [a.agent_id];
-      } else {
-        const c = s.channels[channelName(input.channel)];
-        assert(c, "Unknown channel; subscribe to create it");
-        recipients = c.members.filter(
-          (a) =>
-            a !== this.actor && s.agents[a].participation === "participating",
-        );
-      }
-      const messagePath = this.path("messages", `${mid}.json`);
-      const prepared = record("chat", {
-        message_id: mid,
-        operation_id: op,
-        sender_agent_id: this.actor,
-        sender_name_at_send: s.agents[this.actor].name,
-        created_at: Date.now(),
-        content: input.content,
-        ...(input.dm_recipient
-          ? { recipient_agent_id: input.dm_recipient }
-          : { channel_name: input.channel }),
-        ...(input.reply_to ? { reply_to: id(input.reply_to) } : {}),
-      });
-      try {
-        await atomic(messagePath, prepared, { exclusive: true });
-      } catch (e) {
-        if (e.code !== "EEXIST") throw e;
-      }
-      const actual = this.validateMessage(await json(messagePath));
-      assert(
-        actual.sender_agent_id === this.actor &&
-          actual.content === input.content &&
-          actual.recipient_agent_id === input.dm_recipient &&
-          actual.channel_name === input.channel &&
-          actual.reply_to === input.reply_to,
-        "Operation ID reused with different input",
-      );
-      // Each exclusive immutable order record IS the acceptance commit, not a
-      // held lock or a reservation requiring a second publication. Concurrent
-      // identical retries coalesce to the first accepted record for this ID.
-      const reservations = (await files(this.path("send-order")))
-        .map((f) => Number(f.slice(0, -5)))
-        .filter(Number.isSafeInteger);
-      let sequence =
-        Math.max(0, ...s.sends.map((x) => x.sequence), ...reservations) + 1;
-      for (;;) {
-        assert(Number.isSafeInteger(sequence), "Send sequence exhausted");
-        try {
-          const manifest = record("send", {
-            operation_id: op,
-            message_id: mid,
-            sequence,
-            recipients,
-          });
-          commit = record("send_commit", {
-            manifest,
-            fingerprint,
-            dm_recipient: input.dm_recipient ?? null,
-            created_at: actual.created_at,
-            retirements: Object.fromEntries(
-              recipients.map((a) => [a, s.agents[a].retired_at ?? null]),
-            ),
-          });
-          await this.pin();
-          await atomic(this.path("send-order", `${sequence}.json`), commit, {
-            exclusive: true,
-          });
-          break;
-        } catch (e) {
-          if (e.code !== "EEXIST") throw e;
-          sequence++;
-        }
-      }
-      commit = (await this.state()).sendCommits.get(mid);
-    }
-    assert(
-      commit.fingerprint === fingerprint,
-      "Operation ID reused with different input",
-    );
-    await this.repair();
-    return {
-      message_id: mid,
-      accepted: true,
-      recipient_count: commit.manifest.recipients.length,
-    };
+    return sendChat(this, input, operation);
   }
   validateMessage(m) {
     envelope(m, "chat", [
@@ -980,9 +918,7 @@ export class Swarm {
       if (s.agents[agent].suppressed_deliveries?.includes(send.message_id))
         continue;
       if (await this.receiptFor(send.message_id, agent)) continue;
-      const m = this.validateMessage(
-        await json(this.path("messages", `${send.message_id}.json`)),
-      );
+      const m = await chatFor(this, send, s);
       assert(
         m.message_id === send.message_id &&
           m.operation_id === send.operation_id,
@@ -1005,24 +941,8 @@ export class Swarm {
       }),
     );
   }
-  async readChannel({ name, after_sequence = 0, limit = 50 }) {
-    channelName(name);
-    const s = await this.state();
-    assert(s.channels[name], "Unknown channel");
-    const matches = [];
-    for (const send of s.sends.filter((x) => x.sequence > after_sequence)) {
-      const m = this.validateMessage(
-        await json(this.path("messages", `${send.message_id}.json`)),
-      );
-      if (m.channel_name === name)
-        matches.push({ ...m, sequence: send.sequence });
-    }
-    const messages = matches.slice(0, limit);
-    return {
-      messages,
-      next_sequence: messages.at(-1)?.sequence ?? after_sequence,
-      has_more: matches.length > limit,
-    };
+  async readChannel(query) {
+    return channelPage(this, query);
   }
   async searchChannels(q = {}) {
     const s = await this.state();
@@ -1031,9 +951,7 @@ export class Swarm {
       q.search_messages || q.include_history
         ? await Promise.all(
             s.sends.map(async (x) => ({
-              ...this.validateMessage(
-                await json(this.path("messages", `${x.message_id}.json`)),
-              ),
+              ...(await chatFor(this, x, s)),
               sequence: x.sequence,
             })),
           )
@@ -1089,9 +1007,7 @@ export class Swarm {
         for (const send of s.sends.filter((x) =>
           x.recipients.includes(agent),
         )) {
-          const m = this.validateMessage(
-            await json(this.path("messages", `${send.message_id}.json`)),
-          );
+          const m = await chatFor(this, send, s);
           if (m.recipient_agent_id)
             assert(
               await this.receiptFor(m.message_id, agent),

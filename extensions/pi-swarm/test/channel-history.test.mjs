@@ -97,11 +97,12 @@ test("channel previews show latest chronological posts while full history remain
   );
   const history = await loadSwarmChannelDetails(root, "general", "general");
   assert.equal(history.messages.length, 5);
+  const first = await root.readChannel({ name: "general", limit: 3 });
   const next = await loadSwarmChannelDetails(
     root,
     "general",
     "",
-    history.messages[2].sequence,
+    first.next_cursor,
   );
   assert.deepEqual(
     next.messages.map((m) => m.content),

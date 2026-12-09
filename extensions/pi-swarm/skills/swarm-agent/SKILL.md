@@ -22,9 +22,9 @@ Create a channel by subscribing: `subscribe_to_channel({name:"parser-work",subsc
 - Use workstream channels for questions, ownership claims, handoffs and decisions relevant to that group.
 - Use a shared `results` or `announcements` channel for durable outcomes; subscribe/create it and invite relevant peers explicitly. New subscriptions receive future deliveries; read history to catch up.
 - Announce what you intend to own, wait for coordination where overlap matters, then post progress/results. Announcements help coordination; they are not atomic task locks.
-- `search_channels({search_term:"parser"})` finds room metadata; `search_channels({search_messages:"validation"})` searches public message content. `read_channel` paginates with `after_sequence` and `next_sequence`.
-- `send_message({channel:"parser-work",content:"..."})` publishes attributed history and delivers to current subscribers. Your own post is visible in history without echoing to your mailbox.
-- `send_message({dm_recipient:"UUID",content:"...",reply_to:"message-UUID"})` is for direct requests/handoffs. Include links/paths, exact scope and a clear question or expected result.
+- `search_channels({search_term:"parser"})` finds room metadata; `search_channels({search_messages:"validation"})` searches public message content. `read_channel` returns `next_cursor`; pass it as `cursor` on the next call. Cursors track seen IDs, so late-synchronized older posts remain discoverable. Keep the cursor even when `has_more` is false for later polling.
+- `send_message({channel:"parser-work",content:"..."})` publishes attributed history and delivers to current subscribers. Your own post is visible in history without echoing to your mailbox. Posting a missing room creates its history; a zero-subscriber warning means the post is retained, not actively delivered. Joining returns recent history as context, not replayed assignments.
+- `send_message({dm_recipient:"UUID",content:"...",reply_to:"message-UUID"})` is for direct requests/handoffs. Include links/paths, exact scope and a clear question or expected result. Read delivery warnings: durable acceptance is different from a running recipient or a reply. Stopped/failed/uncertain agents retain messages but need operator/root attention. Runtime steering notices report later launch or delivery failures; inspect the identified launch log and explicitly restart retained identities rather than assuming successful startup.
 
 ## Complete and hand off
 

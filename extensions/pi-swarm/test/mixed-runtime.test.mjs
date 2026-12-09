@@ -19,6 +19,8 @@ test(
     for (const name of [
       "storage.ts",
       "filesystem.ts",
+      "pi-runtime.ts",
+      "messaging.ts",
       "config.ts",
       "core.ts",
       "sessions.ts",

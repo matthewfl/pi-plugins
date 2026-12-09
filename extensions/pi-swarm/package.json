@@ -1,6 +1,6 @@
 {
   "name": "@matthewfl/pi-swarm",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "type": "module",
   "description": "Persistent Pi subagents with filesystem messaging, channels, and local or cluster launching.",
   "license": "MIT",
@@ -33,7 +33,7 @@
     "test:e2e": "npm run build && node --test test/rpc-e2e.test.mjs",
     "build": "node scripts/build.mjs",
     "prepack": "npm run build",
-    "check": "node --check index.ts && node --check dashboard.ts && node --check storage.ts && node --check filesystem.ts && node --check core.ts && node --check config.ts && node --check sessions.ts && node --check runtime.ts && node --check worker.mjs && node --check scripts/build.mjs && node --check skills/swarm-management/examples/slurm-adapter.mjs && bash -n skills/swarm-management/examples/worker-job.sh",
+    "check": "node --check index.ts && node --check dashboard.ts && node --check storage.ts && node --check filesystem.ts && node --check pi-runtime.ts && node --check messaging.ts && node --check core.ts && node --check config.ts && node --check sessions.ts && node --check runtime.ts && node --check worker.mjs && node --check scripts/build.mjs && node --check skills/swarm-management/examples/slurm-adapter.mjs && bash -n skills/swarm-management/examples/worker-job.sh",
     "typecheck": "tsc -p tsconfig.json",
     "prepublishOnly": "npm run typecheck && npm run check"
   },

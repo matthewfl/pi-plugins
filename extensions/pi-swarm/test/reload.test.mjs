@@ -26,6 +26,8 @@ test(
       "index.ts",
       "storage.ts",
       "filesystem.ts",
+      "pi-runtime.ts",
+      "messaging.ts",
       "config.ts",
       "core.ts",
       "sessions.ts",

@@ -8,6 +8,7 @@ import { atomic, json } from "../storage.ts";
 import { workerArgs } from "../runtime.ts";
 import { supervise } from "../worker.mjs";
 import { sdk } from "../sessions.ts";
+import { postNotice } from "../messaging.ts";
 test(
   "actual SDK worker stays alive idle, persists assignment/chat receipt, stops and resumes own history (loopback fake model only)",
   { timeout: 20000 },
@@ -94,6 +95,10 @@ test(
       if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prior;
     });
+    await root.send({
+      channel: "general",
+      content: "EARLY_GENERAL_CONTEXT_42",
+    });
     const b = await child(root, { context: "clean" });
     // Inherited histories may contain another agent's assignment. Bootstrap
     // must key its one-time task delivery by this agent, not customType alone.
@@ -119,6 +124,23 @@ test(
       10000,
     );
     assert.equal(requests.length, 1);
+    assert(JSON.stringify(requests[0]).includes("EARLY_GENERAL_CONTEXT_42"));
+    const eventId = await postNotice(b, {
+      key: "isolated-launch-failure",
+      content: "LAUNCH_FAILURE_NOTICE_42: worker failed before admission",
+      details: { phase: "launch" },
+    });
+    await until(async () => {
+      try {
+        return !!(await json(
+          root.path("agents", b.actor, "event-receipts", `${eventId}.json`),
+        ));
+      } catch {
+        return false;
+      }
+    });
+    await until(() => requests.length === 2);
+    assert(JSON.stringify(requests[1]).includes("LAUNCH_FAILURE_NOTICE_42"));
     const dm = await root.send(
       {
         dm_recipient: b.actor,
@@ -140,7 +162,7 @@ test(
       }
     }, 10000);
     assert((await fs.readFile(sessionPath, "utf8")).includes("pi-swarm-chat"));
-    await until(() => requests.length === 2);
+    await until(() => requests.length === 3);
     await root.stop();
     await task;
     assert.equal(
@@ -167,8 +189,8 @@ test(
     await new Promise((r) => setTimeout(r, 1500));
     assert.equal(
       requests.length,
-      2,
-      "restart must not repeat assignment or persisted DM",
+      3,
+      "restart must not repeat assignment, persisted notice or DM",
     );
     await until(async () => {
       try {
@@ -189,6 +211,15 @@ test(
         (e) =>
           e.customType === "pi-swarm-assignment" &&
           e.details?.agent_id === b.actor,
+      ).length,
+      1,
+    );
+    assert.equal(
+      persisted.filter(
+        (e) =>
+          e.type === "custom_message" &&
+          e.customType === "pi-swarm-notice" &&
+          e.details?.event_id === eventId,
       ).length,
       1,
     );

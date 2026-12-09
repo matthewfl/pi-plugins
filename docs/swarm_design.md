@@ -25,28 +25,31 @@ For A → B → C, retiring B reparents C to A while preserving B as fork origin
   metadata/HEAD
   metadata/revisions/<id>.json     # registry, channels, operations, lifecycle
   metadata/lock/
-  send-order/SEQUENCE.json
+  channels/<name>/channel.json
+  channels/<name>/messages/<uuid>.json # self-contained attributed commits
   agents/<id>/session.jsonl
-  agents/<id>/inbox/<message>.json
+  agents/<id>/mailbox/<message>.json # self-contained DM commits
+  agents/<id>/inbox/<message>.json  # repairable delivery hints
+  agents/<id>/events/<event>.json   # durable launch/delivery feedback
   agents/<id>/receipts/<message>.json
   agents/<id>/control/<request>.json
   agents/<id>/runtime/             # owner, handshake, heartbeat, diagnostics
-  messages/<message>.json          # canonical attributed content
+  messages/<message>.json          # idempotent preparation cache
   launches/<id>/                  # immutable request, observations, logs
   shutdown/<request>.json          # independent durable controls
 ```
 
 Mailbox paths exist for retained agents, including queued/stopped/retired identities. Persist namespace-relative references and map the namespace mount when generating worker argv. The root's primary Pi session stays at its original registered path; a namespace checkpoint supports explicit restoration. Workers' authoritative sessions live in the namespace.
 
-Use temporary files on the destination filesystem followed by atomic publication. Complete immutable records become visible together. Short metadata transactions publish a complete new revision then atomically replace HEAD for registry/subscription/lifecycle changes. Common sends publish immutable ordered acceptance records without acquiring that lock; per-agent status, receipts and runtime observations are independent files. Session copying, model execution, adapters and fan-out happen outside the metadata lock. Chat/control polling runs separately from scheduler maintenance. Ownership claims prevent concurrent session writers. Complete same-host metadata-lock claims with matching kernel-boot/PID-namespace provenance can be reclaimed after OS-confirmed owner death with an exclusive recovery election. Hostname equality alone is insufficient across containers; runtime claims additionally require launch/containment evidence and foreign/unknown PID domains remain fenced. Timestamps remain observations.
+Use temporary files on the destination filesystem followed by atomic publication. Complete immutable records become visible together. Short metadata transactions publish a complete new revision then atomically replace HEAD for registry/subscription/lifecycle changes. Common sends publish self-contained UUID-addressed acceptance records without acquiring that lock; per-agent status, receipts and runtime observations are independent files. Session copying, model execution, adapters and fan-out happen outside the metadata lock. Chat/control polling runs separately from scheduler maintenance. Ownership claims prevent concurrent session writers. Complete same-host metadata-lock claims with matching kernel-boot/PID-namespace provenance can be reclaimed after OS-confirmed owner death with an exclusive recovery election. Hostname equality alone is insufficient across containers; runtime claims additionally require launch/containment evidence and foreign/unknown PID domains remain fenced. Timestamps remain observations.
 
 Target deployments validate directory locking, atomic visibility and durability on their shared storage. `fs.watch` supplies latency hints, while periodic serialized rescans and startup reconciliation establish delivery progress even when remote events are missed.
 
 ## 3. Messages and channels
 
-Protocol-1 chat envelopes carry stable random message/operation IDs, attributed sender ID/name, one DM recipient or channel, content, creation time and optional reply reference. Send acceptance commits canonical content plus a sampled committed recipient snapshot and sequence through exclusive immutable `send-order` publication. Stable operation/message IDs coalesce concurrent retries. A sender dying before acceptance cannot hold other senders' progress; old metadata-indexed sends remain readable. Derived inbox files can be repaired after interrupted fan-out. Receipt reconciliation uses persisted Pi delivery IDs to cover append-before-receipt crashes. Receipts establish entry into history; explicit replies establish application-level completion. Peer chat is queued as Pi steering during active runs, before the next provider request after current tools, and triggers a turn when idle.
+Protocol-1 chat envelopes carry stable random message/operation IDs, attributed sender ID/name, one DM recipient or channel, content, creation time and optional reply reference. Send acceptance commits canonical content plus a sampled recipient snapshot through exclusive publication at a channel-name-addressed or per-agent UUID filename. A commit carries its own content, tolerating out-of-order cache synchronization. Channel history resolves its folder directly; opaque ID cursors rescan unseen posts, including older timestamps arriving late. Timestamp/ID sorting is a presentation order, not a durable sequence watermark. Stable operation/message IDs coalesce concurrent retries. A sender dying before acceptance cannot hold other senders' progress; old metadata-indexed sends remain readable. Derived inbox files can be repaired after interrupted fan-out. Receipt reconciliation uses persisted Pi delivery IDs to cover append-before-receipt crashes. Receipts establish entry into history; explicit replies establish application-level completion. Peer chat is queued as Pi steering during active runs, before the next provider request after current tools, and triggers a turn when idle.
 
-Retries of the same operation preserve its IDs/result; distinct model tool calls remain distinct operations. Ordered committed deliveries and deduplication support at-least-once delivery. External tool effects remain task-level reconciliation work after interrupted execution.
+Retries of the same operation preserve its IDs/result; distinct model tool calls remain distinct operations. ID-based committed deliveries and deduplication support at-least-once delivery. Send results report acceptance separately from recipient readiness, warning about stopped, failed, offline or uncertain executions. Posts to new or empty channels retain discoverable history; joining returns recent context and first startup supplies recent general history. Asynchronous launch failures and later failed deliveries generate durable deduplicated steering notices for the parent or sender. Fork results explicitly identify unconfirmed startup; local SDK/worker preflight catches resolvable failures before allocation. External tool effects remain task-level reconciliation work after interrupted execution.
 
 Subscribing creates a missing normalized channel. Every participating agent subscribes to `general`; retirement removes subscriptions and revival restores `general`. Sender posts remain in canonical history without echoing to its own inbox. Subscription boundaries use the committed recipient snapshot, and retirement suppresses old channel wake-ups.
 
@@ -154,7 +157,7 @@ Rollout:
 
 Mixed builds must implement the namespace's active transport capability. Creation provenance and accepted launch requests remain unchanged; pre-append binaries are replaced during append transport activation rather than kept running against unreadable message records.
 
-The explicit `chat_transport: "append-v1"` namespace capability activates append-only common-message operations. Activation preserves existing sends/history and requires old worker owners to be stopped; earlier binaries reject the unfamiliar marker instead of silently missing new sends. Subsequent releases implementing this capability can coexist. A new required field, changed meaning or control behavior otherwise requires a declared new protocol and a tested release-specific migration. Migrate at a quiescent checkpoint with a complete namespace backup and retained stop state. Unsupported protocol/maintenance states block ordinary work. Rollback after new accepted work must reconcile it rather than silently discard newer messages/receipts. Pi/plugin session formats remain governed by their own compatibility contracts.
+The explicit `chat_transport: "mailbox-v2"` namespace capability activates named, self-contained mailbox operations. Activation migrates retained legacy sends into their named destinations before publishing the marker. Activation preserves existing sends/history and requires old worker owners to be stopped; earlier binaries reject the unfamiliar marker instead of silently missing new sends. Subsequent releases implementing this capability can coexist. A new required field, changed meaning or control behavior otherwise requires a declared new protocol and a tested release-specific migration. Migrate at a quiescent checkpoint with a complete namespace backup and retained stop state. Unsupported protocol/maintenance states block ordinary work. Rollback after new accepted work must reconcile it rather than silently discard newer messages/receipts. Pi/plugin session formats remain governed by their own compatibility contracts.
 
 ## 8. Validation
 

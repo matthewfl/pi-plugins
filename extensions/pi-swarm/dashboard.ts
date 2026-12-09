@@ -46,9 +46,13 @@ export async function loadSwarmChannelDetails(
   target,
   name,
   query = "",
-  after_sequence = 0,
+  cursor = undefined,
 ) {
-  const page = await target.readChannel({ name, after_sequence, limit: 100 });
+  const page = await target.readChannel({
+    name,
+    ...(typeof cursor === "number" ? { after_sequence: cursor } : { cursor }),
+    limit: 100,
+  });
   const content = channelMessageQuery(query).toLocaleLowerCase();
   return {
     ...page,
@@ -204,7 +208,11 @@ export function createSwarmDashboard(options, ui) {
     try {
       const previous = more ? detailCache.get(id) : undefined;
       const result = a.channel
-        ? await loadChannelDetails(a.name, query, previous?.next_sequence ?? 0)
+        ? await loadChannelDetails(
+            a.name,
+            query,
+            previous?.next_cursor ?? previous?.next_sequence ?? undefined,
+          )
         : await loadDetails(id);
       if (!closed && (!a.channel || query === input.getValue()))
         detailCache.set(

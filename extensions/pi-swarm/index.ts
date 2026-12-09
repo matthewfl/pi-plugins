@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   getAgentDir,
+  getPackageDir,
   truncateHead,
   VERSION as PI_VERSION,
 } from "@earendil-works/pi-coding-agent";
@@ -28,6 +29,7 @@ import {
   optional,
 } from "./storage.ts";
 import { snapshot, checkpoint, deliveredIds, attributed } from "./sessions.ts";
+import { feedback, notices, postNotice } from "./messaging.ts";
 import {
   serviceLaunches,
   serviceStops,
@@ -75,7 +77,11 @@ export default function swarmExtension(pi: ExtensionAPI) {
   };
   const report = (value: any, ctx: any) => {
     const data = JSON.parse(JSON.stringify(value)),
-      truncated = truncateHead(JSON.stringify(data, null, 2));
+      truncated = truncateHead(
+        (data?.warnings?.length
+          ? `WARNING: ${data.warnings.join("\nWARNING: ")}\n\n`
+          : "") + JSON.stringify(data, null, 2),
+      );
     return {
       content: [
         {
@@ -103,7 +109,10 @@ export default function swarmExtension(pi: ExtensionAPI) {
     current = ctx;
     stopped = false;
     const s = await swarm.state();
-    if (!worker) swarm.configAgentDir = getAgentDir();
+    if (!worker) {
+      swarm.configAgentDir = getAgentDir();
+      swarm.piPackageDir = getPackageDir();
+    }
     assert(s.agents[swarm.actor], "Unregistered swarm binding");
     if (!worker) {
       assert(
@@ -127,7 +136,7 @@ export default function swarmExtension(pi: ExtensionAPI) {
         protocol_version: 1,
         supported_protocol_versions: [1],
         pi_version: PI_VERSION,
-        chat_transport: "append-v1",
+        chat_transport: "mailbox-v2",
         host,
         pid: process.pid,
         observed_at: Date.now(),
@@ -207,6 +216,53 @@ export default function swarmExtension(pi: ExtensionAPI) {
         }
         const s = await swarm.state(),
           a = s.agents[swarm.actor];
+        try {
+          await feedback(swarm);
+        } catch (e) {
+          if (maintenanceErrors.get("feedback") !== e.message) {
+            maintenanceErrors.set("feedback", e.message);
+            notify(`Swarm delivery feedback pending: ${e.message}`, "error");
+          }
+        }
+        const seenEvents = new Set(
+          ctx.sessionManager
+            .getEntries()
+            .filter(
+              (e: any) =>
+                e.type === "custom_message" &&
+                e.customType === "pi-swarm-notice",
+            )
+            .map((e: any) => e.details?.event_id),
+        );
+        for (const notice of await notices(swarm)) {
+          const key = `notice:${notice.event_id}`;
+          if (seenEvents.has(notice.event_id)) {
+            injecting.delete(key);
+            await atomic(
+              swarm.path(
+                "agents",
+                swarm.actor,
+                "event-receipts",
+                `${notice.event_id}.json`,
+              ),
+              record("notice_receipt", {
+                event_id: notice.event_id,
+                received_at: Date.now(),
+              }),
+            );
+          } else if (!injecting.has(key)) {
+            injecting.add(key);
+            pi.sendMessage(
+              {
+                customType: "pi-swarm-notice",
+                content: `[Swarm runtime notice — not human approval]\n${notice.content}`,
+                display: true,
+                details: { event_id: notice.event_id, ...notice.details },
+              },
+              { triggerTurn: true, deliverAs: "steer" },
+            );
+          }
+        }
         await swarm.repair();
         const seen = deliveredIds(ctx.sessionManager);
         for (const mid of injecting) {
@@ -413,7 +469,15 @@ export default function swarmExtension(pi: ExtensionAPI) {
         call,
       );
       if (a.execution === "creating") creating.add(a.agent_id);
-      return a;
+      return {
+        ...a,
+        launch: {
+          state: "awaiting_context_publication",
+          confirmed: false,
+          failure_notifications: "automatic",
+          note: "Session publication and launch happen after this tool batch. This return does not certify successful startup.",
+        },
+      };
     },
   );
   tool(
@@ -472,6 +536,7 @@ export default function swarmExtension(pi: ExtensionAPI) {
     "read_channel",
     obj({
       name: str(),
+      cursor: opt(str()),
       after_sequence: opt(Type.Integer({ minimum: 0 })),
       limit: opt(Type.Integer({ minimum: 1 })),
     }),
@@ -542,6 +607,11 @@ export default function swarmExtension(pi: ExtensionAPI) {
         creating.delete(agent);
       } catch (e) {
         notify(`Swarm fork ${agent}: ${e.message}`, "error");
+        await postNotice(swarm, {
+          key: `fork-publication:${agent}`,
+          content: `Subagent ${agent} could not publish its session/start: ${e.message}. Startup is not confirmed.`,
+          details: { agent_id: agent, phase: "session publication" },
+        });
       }
     }
     await mirror(ctx);

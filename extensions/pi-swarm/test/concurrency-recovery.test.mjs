@@ -316,10 +316,36 @@ test("failure persisting running outcome fences live child before publishing ter
   }
 });
 
-test("append transport activation preserves retained state, gates running older nodes and is root-only", async (t) => {
+test("mailbox transport activation preserves retained state, gates running older nodes and is root-only", async (t) => {
   const { root } = await fixture(t),
     b = await child(root);
-  await root.send({ dm_recipient: b.actor, content: "retained history" });
+  const retained = await root.send({
+    dm_recipient: b.actor,
+    content: "retained history",
+  });
+  const canonical = root.path(
+    "agents",
+    b.actor,
+    "mailbox",
+    `${retained.message_id}.json`,
+  );
+  const saved = await json(canonical);
+  await fs.rm(canonical);
+  await atomic(
+    root.path("send-order", "1.json"),
+    record("send_commit", {
+      manifest: record("send", {
+        message_id: retained.message_id,
+        operation_id: saved.chat.operation_id,
+        recipients: saved.recipients,
+        sequence: 1,
+      }),
+      fingerprint: saved.fingerprint,
+      retirements: saved.retirements,
+      dm_recipient: b.actor,
+      created_at: saved.chat.created_at,
+    }),
+  );
   const n = await root.pin();
   const { chat_transport, ...legacy } = n;
   await atomic(root.path("namespace.json"), legacy);
@@ -334,7 +360,8 @@ test("append transport activation preserves retained state, gates running older 
   await root.upgradeTransport();
   assert.equal((await root.pin()).root_session_id, n.root_session_id);
   assert.equal((await b.pending())[0].content, "retained history");
-  assert.equal((await root.pin()).chat_transport, "append-v1");
+  assert.equal((await root.pin()).chat_transport, "mailbox-v2");
+  assert.equal((await json(canonical)).chat.content, "retained history");
 });
 
 test("late send publication preserves retirement boundaries and order across lifecycle commits", async (t) => {
@@ -348,7 +375,11 @@ test("late send publication preserves retirement boundaries and order across lif
       gate = new Promise((r) => (release = r));
     let held = false;
     io.link = async (source, destination, ...args) => {
-      if (!held && destination.includes("/send-order/")) {
+      if (
+        !held &&
+        (destination.includes("/channels/general/messages/") ||
+          destination.includes("/mailbox/"))
+      ) {
         held = true;
         entered();
         await gate;
@@ -373,8 +404,7 @@ test("late send publication preserves retirement boundaries and order across lif
     { channel: "general", content: "late old membership" },
     async () => {
       await root.retire(b.actor);
-      // Metadata sequence advances, but cannot make another send jump past the
-      // stalled sender's still-unpublished order slot.
+      // Independent publication progresses while an older message is delayed.
       await root.transaction(() => null);
       fast = await root.send({
         channel: "general",
@@ -386,7 +416,7 @@ test("late send publication preserves retirement boundaries and order across lif
   const history = (await root.readChannel({ name: "general" })).messages;
   assert.deepEqual(
     history.map((m) => m.message_id),
-    [fast.message_id, late.message_id],
+    [late.message_id, fast.message_id],
   );
   assert.equal((await c.pending()).length, 2);
   const d = await child(root);
